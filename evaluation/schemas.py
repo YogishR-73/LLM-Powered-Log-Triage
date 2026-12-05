@@ -284,6 +284,7 @@ class IncidentPrediction(BaseModel):
     explanation: str | None = None
     latency_ms: float = Field(ge=0.0)
     token_usage: TokenUsageRecord | None = None
+    error_type: str | None = None
     error_message: str | None = None
     raw_output: dict[str, Any] | None = None
 
@@ -309,6 +310,10 @@ class EvaluationSummary(BaseModel):
     n_incidents: int = Field(ge=0)
     n_succeeded: int = Field(ge=0)
     n_failed: int = Field(ge=0)
+    n_scored: int = Field(default=0, ge=0)
+    n_scoring_failed: int = Field(default=0, ge=0)
+    prediction_success_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    prediction_failure_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     structured_output_failure_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     top_1_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
     top_3_accuracy: float | None = Field(default=None, ge=0.0, le=1.0)

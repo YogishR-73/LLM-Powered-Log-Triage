@@ -771,3 +771,44 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - `data/synthetic_rca_fixture.json` only has `smoke` cases; `MajorityServiceBaseline` requires a multi-split dataset with `train` and `dev`/`test` splits.
 9. **Phase 3 Handoff:**
    - Proceed to **Phase 3** (error handling / robustness / next audit item as directed) without weakening Phase 1 label-leakage protections or Phase 2 baseline contracts.
+
+
+### 2026-12-05 20:15 IST — Phase 3: Per-case Error Handling and Correct Failure Metrics — COMPLETE
+
+1. **Workspace, Branch & Base Commits:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commits verified in history: `ed3a8dc` (Phase 1) and `a3952f4` (Phase 2).
+2. **Phase 3 Status:** **COMPLETE** (Phase 4 dashboard integration not started).
+3. **Existing Failure-Handling Behavior & Problems Discovered:**
+   - `evaluate_fixture_with_adapter()` in `evaluation/pipeline_adapter.py` called `adapter.run_case(case_input)` without per-case exception isolation; any raised exception or malformed return aborted the entire fixture loop, preventing subsequent independent cases from running and causing `run_rca_experiment()` to omit `predictions.jsonl` and `evaluation.json`.
+   - `IncidentPrediction` lacked an `error_type` field for recording exception categories, and `EvaluationSummary` lacked `prediction_success_rate`, `prediction_failure_rate`, `n_scored`, and `n_scoring_failed`.
+   - `rca_evaluation_metrics()` in `evaluation/metrics.py` raised `ValueError` on predictions lacking matching ground truth instead of distinguishing scoring/ground-truth failures from prediction failures, and did not expose `n_scored`, `n_scoring_failed`, `prediction_success_rate`, `top_1_accuracy_on_succeeded`, or `mean_reciprocal_rank_on_succeeded`.
+4. **Design Decisions & Status Representation:**
+   - **Per-case isolation (`evaluation/pipeline_adapter.py`):**
+     - `evaluate_fixture_with_adapter()` now wraps `adapter.run_case(case_input)` per case, preserving deterministic `fixture.cases` ordering.
+     - Systemic errors (`NotImplementedError`, `MemoryError`, `KeyboardInterrupt`, `SystemExit`) propagate immediately; per-case exceptions (`TimeoutError` -> `"timeout"`, `json.JSONDecodeError`/`ValidationError` -> `"invalid_output"`, other `Exception`s -> `"error"`) are captured as `IncidentPrediction` records with empty `ranked_services`, `error_type=type(exc).__name__`, and single-line bounded `_sanitize_error_message(exc)` (no stack traces or raw secrets).
+     - Invalid return types (`InvalidPredictionType`) and `case_id` mismatches (`CaseIdMismatch`) are also isolated as `status="invalid_output"`.
+   - **Schema extensions (`evaluation/schemas.py`):**
+     - Added `error_type: str | None = None` to `IncidentPrediction`.
+     - Added `n_scored`, `n_scoring_failed`, `prediction_success_rate`, and `prediction_failure_rate` (defaulted for backward compatibility) to `EvaluationSummary`.
+   - **Experiment artifacts (`experiments/rca_experiment_runner.py`):**
+     - `run_rca_experiment()` sets `"partial_failure"` when `n_failed > 0` or `n_scoring_failed > 0`, `"failed"` when all cases fail prediction, and records `case_statuses` (`case_id`, `status`, `error_type`) in `summary.json` alongside `predictions.jsonl` and `evaluation.json`.
+5. **Metric Definitions & Denominators (`evaluation/metrics.py`):**
+   - `n_incidents`: total intended evaluation cases (`len(cases)`).
+   - `n_succeeded` / `n_failed`: prediction-level counts (`n_succeeded + n_failed == n_incidents`).
+   - `prediction_success_rate = n_succeeded / n_incidents`; `prediction_failure_rate = failed_prediction_rate = n_failed / n_incidents`.
+   - `n_scored` / `n_scoring_failed` / `n_missing_ground_truth`: scoring-level counts distinguishing missing/invalid ground truth from prediction failures.
+   - `top_1_accuracy`, `top_k_accuracy`, `recall_at_k`, `mean_reciprocal_rank`: denominator = `n_scored` (failed predictions with valid ground truth score `0.0`).
+   - `top_1_accuracy_on_succeeded`, `mean_reciprocal_rank_on_succeeded`: denominator = `n_succeeded` among scored cases (`None` if `0`).
+6. **Files Modified / Added:**
+   - Modified: `evaluation/schemas.py`, `evaluation/pipeline_adapter.py`, `evaluation/metrics.py`, `experiments/rca_experiment_runner.py`, `AGENTS.md`.
+   - Added: `tests/test_phase3_error_handling_and_failure_metrics.py`.
+7. **Tests Added & Exact Results (`.venv312`, Python 3.12.10):**
+   - Focused Phase 1–3 tests (`tests/test_phase3_error_handling_and_failure_metrics.py`, `tests/test_phase1_schema_and_loader.py`, `tests/test_phase2_baselines_and_metrics.py`, `tests/test_phase3_experiment_runner_and_ablations.py`): **41 passed in 8.89s**.
+   - Full suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **506 passed, 1 skipped, 1 warning in 30.35s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check`: exit `0`.
+8. **Known Limitations:**
+   - `evaluation/dashboard_data.py` and `app/dashboard.py` have not yet been updated to surface `n_scoring_failed`, `prediction_success_rate`, `error_type`, or `case_statuses` (deferred to Phase 4).
+9. **Phase 4 Handoff:**
+   - Proceed to **Phase 4** (dashboard integration) using the new `EvaluationSummary`, `rca_evaluation_metrics`, `IncidentPrediction.error_type`, and `summary.json["case_statuses"]` fields while keeping backward compatibility with older manifests.

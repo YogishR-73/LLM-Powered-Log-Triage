@@ -444,7 +444,7 @@ def run_rca_experiment(
 
         if rca_metrics["n_failed"] == rca_metrics["n_incidents"] and rca_metrics["n_incidents"] > 0:
             status = "failed"
-        elif rca_metrics["n_failed"] > 0:
+        elif rca_metrics["n_failed"] > 0 or rca_metrics.get("n_scoring_failed", 0) > 0:
             status = "partial_failure"
 
         # Save raw predictions separately as JSONL
@@ -458,16 +458,26 @@ def run_rca_experiment(
         )
         save_evaluation_result(result, out_dir / "evaluation.json")
 
+        case_statuses = [
+            {
+                "case_id": p.case_id,
+                "status": p.status,
+                "error_type": p.error_type,
+            }
+            for p in result.predictions
+        ]
         eval_summary = {
             "status": status,
             "is_synthetic": full_fixture.is_synthetic,
             "rca_metrics": rca_metrics,
             "efficiency_metrics": eff_metrics,
+            "case_statuses": case_statuses,
         }
         (out_dir / "summary.json").write_text(_canonical_json(eval_summary), encoding="utf-8")
         log_lines.append(
             f"Completed evaluation status={status} top1={rca_metrics['top_1_accuracy']} "
-            f"mrr={rca_metrics['mean_reciprocal_rank']} failed={rca_metrics['n_failed']}"
+            f"mrr={rca_metrics['mean_reciprocal_rank']} succeeded={rca_metrics['n_succeeded']} "
+            f"failed={rca_metrics['n_failed']} scoring_failed={rca_metrics.get('n_scoring_failed', 0)}"
         )
     except Exception as exc:
         status = "failed"

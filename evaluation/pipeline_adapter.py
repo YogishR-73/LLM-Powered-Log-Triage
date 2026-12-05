@@ -10,11 +10,14 @@ contract verification. Do NOT report mock adapter outputs as real system results
 """
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from evaluation.metrics import latency_summary_ms, ranked_root_cause_metrics
+from pydantic import ValidationError
+
+from evaluation.metrics import latency_summary_ms, rca_evaluation_metrics
 from evaluation.schemas import (
     DatasetMetadata,
     EvaluationResult,
@@ -23,6 +26,7 @@ from evaluation.schemas import (
     IncidentInput,
     IncidentPrediction,
     ModelConfigSnapshot,
+    PredictionStatus,
     RCADatasetFixture,
 )
 from src.log_intelligence import IngestConfig, ingest_lines
@@ -101,6 +105,25 @@ class MockTriageAdapter:
         )
 
 
+def _sanitize_error_message(exc_or_msg: BaseException | str, *, max_len: int = 240) -> str:
+    """Return a single-line, bounded, stack-trace-free error message for artifacts."""
+    raw = str(exc_or_msg)
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned:
+        cleaned = type(exc_or_msg).__name__ if isinstance(exc_or_msg, BaseException) else "UnknownError"
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _classify_prediction_exception(exc: Exception) -> PredictionStatus:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, (json.JSONDecodeError, ValidationError)):
+        return "invalid_output"
+    return "error"
+
+
 def evaluate_fixture_with_adapter(
     fixture: RCADatasetFixture,
     adapter: TriageAdapter,
@@ -108,36 +131,77 @@ def evaluate_fixture_with_adapter(
     run_id: str,
     dataset_sha256: str | None = None,
 ) -> EvaluationResult:
-    """Run an adapter over all cases in a validated fixture and build an EvaluationResult."""
+    """Run an adapter over all cases in a validated fixture with per-case isolation."""
     predictions: list[IncidentPrediction] = []
-    ranked_preds: list[list[str]] = []
     ground_truths: list[GroundTruth] = []
     latencies: list[float] = []
 
     for case in fixture.cases:
         case_input = case.to_input()
         truth = case.to_ground_truth()
-        pred = adapter.run_case(case_input)
+        ground_truths.append(truth)
+
+        t0 = time.perf_counter()
+        try:
+            pred = adapter.run_case(case_input)
+        except (NotImplementedError, MemoryError):
+            raise
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            pred = IncidentPrediction(
+                case_id=case.case_id,
+                status=_classify_prediction_exception(exc),
+                ranked_services=[],
+                cited_event_ids=[],
+                explanation=None,
+                latency_ms=round(elapsed_ms, 4),
+                error_type=type(exc).__name__,
+                error_message=_sanitize_error_message(exc),
+            )
+        else:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if not isinstance(pred, IncidentPrediction):
+                pred = IncidentPrediction(
+                    case_id=case.case_id,
+                    status="invalid_output",
+                    ranked_services=[],
+                    cited_event_ids=[],
+                    explanation=None,
+                    latency_ms=round(elapsed_ms, 4),
+                    error_type="InvalidPredictionType",
+                    error_message=f"Adapter returned {type(pred).__name__} instead of IncidentPrediction.",
+                )
+            elif pred.case_id != case.case_id:
+                pred = IncidentPrediction(
+                    case_id=case.case_id,
+                    status="invalid_output",
+                    ranked_services=[],
+                    cited_event_ids=[],
+                    explanation=None,
+                    latency_ms=pred.latency_ms,
+                    error_type="CaseIdMismatch",
+                    error_message=(
+                        f"Adapter returned prediction for case_id={pred.case_id!r}, "
+                        f"expected {case.case_id!r}."
+                    ),
+                )
+
         predictions.append(pred)
         latencies.append(pred.latency_ms)
-        ground_truths.append(truth)
-        ranked_preds.append(pred.ranked_services if pred.status == "ok" else [])
 
-    truths = [truth.root_cause_service for truth in ground_truths]
-
-    n_total = len(predictions)
-    n_failed = sum(1 for p in predictions if p.status != "ok")
-    n_succeeded = n_total - n_failed
-    rca_metrics = ranked_root_cause_metrics(ranked_preds, truths, ks=(1, 3)) if n_total else None
-
+    rca_metrics = rca_evaluation_metrics(predictions, ground_truths, ks=(1, 3))
     summary = EvaluationSummary(
-        n_incidents=n_total,
-        n_succeeded=n_succeeded,
-        n_failed=n_failed,
-        structured_output_failure_rate=(n_failed / n_total) if n_total else None,
-        top_1_accuracy=rca_metrics["top_1_accuracy"] if rca_metrics else None,
-        top_3_accuracy=rca_metrics["top_k_accuracy"]["3"] if rca_metrics else None,
-        mean_reciprocal_rank=rca_metrics["mean_reciprocal_rank"] if rca_metrics else None,
+        n_incidents=rca_metrics["n_incidents"],
+        n_succeeded=rca_metrics["n_succeeded"],
+        n_failed=rca_metrics["n_failed"],
+        n_scored=rca_metrics["n_scored"],
+        n_scoring_failed=rca_metrics["n_scoring_failed"],
+        prediction_success_rate=rca_metrics["prediction_success_rate"],
+        prediction_failure_rate=rca_metrics["prediction_failure_rate"],
+        structured_output_failure_rate=rca_metrics["failed_prediction_rate"],
+        top_1_accuracy=rca_metrics["top_1_accuracy"],
+        top_3_accuracy=rca_metrics["top_k_accuracy"]["3"],
+        mean_reciprocal_rank=rca_metrics["mean_reciprocal_rank"],
         latency_ms=latency_summary_ms(latencies),
     )
 
@@ -156,7 +220,7 @@ def evaluate_fixture_with_adapter(
             source=fixture.source,
             split=split,
             is_synthetic=fixture.is_synthetic,
-            n_cases=n_total,
+            n_cases=rca_metrics["n_incidents"],
             dataset_sha256=dataset_sha256,
         ),
         model_config_snapshot=adapter.config_snapshot(),

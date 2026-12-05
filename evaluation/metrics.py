@@ -493,9 +493,23 @@ def rca_evaluation_metrics(
 ) -> dict[str, Any]:
     """Evaluate IncidentPrediction objects aligned to GroundTruth (or IncidentCase).
 
-    Failed, invalid_output, timeout, error, and missing predictions are NEVER
-    dropped from the denominator: they contribute 0.0 to Top-k/MRR and are
-    tracked separately from wrong (``status == "ok"``) predictions.
+    Metric denominators and failure accounting:
+    - ``n_incidents``: total intended evaluation cases (``len(cases)``).
+    - ``n_succeeded`` / ``n_failed``: prediction-level counts over ``n_incidents``;
+      ``prediction_success_rate = n_succeeded / n_incidents`` and
+      ``prediction_failure_rate = failed_prediction_rate = n_failed / n_incidents``.
+      Failed, ``invalid_output``, ``timeout``, ``error``, and missing predictions
+      are NEVER dropped from the denominator.
+    - ``n_scored`` / ``n_scoring_failed``: scoring-level counts distinguishing
+      missing/invalid ground truth from prediction failures. Cases with invalid
+      ground truth or unmatched predictions without ground truth increment
+      ``n_scoring_failed`` (and ``n_missing_ground_truth``) without being
+      misclassified as prediction failures.
+    - ``top_1_accuracy``, ``top_k_accuracy``, ``recall_at_k``, and
+      ``mean_reciprocal_rank`` use ``n_scored`` (all scored evaluation cases,
+      including failed predictions scored as ``0.0``).
+    - ``top_1_accuracy_on_succeeded`` and ``mean_reciprocal_rank_on_succeeded``
+      use only successfully predicted and scored cases as their denominator.
     """
     case_list = list(cases)
     pred_list = list(predictions)
@@ -511,8 +525,7 @@ def rca_evaluation_metrics(
         pred_by_id[pred.case_id] = pred
 
     extra_preds = sorted(set(pred_by_id) - set(case_ids))
-    if extra_preds:
-        raise ValueError(f"predictions contain unknown case_ids: {extra_preds}")
+    n_missing_ground_truth = len(extra_preds)
 
     n_incidents = len(case_list)
     if n_incidents == 0:
@@ -525,6 +538,12 @@ def rca_evaluation_metrics(
             "n_timeout": 0,
             "n_error": 0,
             "n_missing": 0,
+            "n_scored": 0,
+            "n_scoring_failed": n_missing_ground_truth,
+            "n_missing_ground_truth": n_missing_ground_truth,
+            "missing_ground_truth_case_ids": extra_preds,
+            "prediction_success_rate": None,
+            "prediction_failure_rate": None,
             "failed_prediction_rate": None,
             "invalid_prediction_rate": None,
             "schema_failure_rate": None,
@@ -532,6 +551,8 @@ def rca_evaluation_metrics(
             "top_k_accuracy": {str(k): None for k in ks},
             "recall_at_k": {str(k): None for k in ks},
             "mean_reciprocal_rank": None,
+            "top_1_accuracy_on_succeeded": None,
+            "mean_reciprocal_rank_on_succeeded": None,
             "invalid_citation_rate": None,
             "n_citations_total": 0,
             "n_invalid_citations": 0,
@@ -539,38 +560,64 @@ def rca_evaluation_metrics(
 
     ranked_lists: list[list[str]] = []
     truths: list[str] = []
+    succeeded_ranked_lists: list[list[str]] = []
+    succeeded_truths: list[str] = []
     n_succeeded = 0
     n_wrong_top1 = 0
     n_invalid_output = 0
     n_timeout = 0
     n_error = 0
     n_missing = 0
+    n_scoring_failed = n_missing_ground_truth
     n_citations_total = 0
     n_invalid_citations = 0
 
     for case in case_list:
-        truths.append(case.root_cause_service)
+        gt_service = getattr(case, "root_cause_service", None)
+        valid_gt = isinstance(gt_service, str) and bool(gt_service.strip())
         pred = pred_by_id.get(case.case_id)
         if pred is None:
             n_missing += 1
-            ranked_lists.append([])
+            if valid_gt:
+                truths.append(gt_service)
+                ranked_lists.append([])
+            else:
+                n_scoring_failed += 1
             continue
 
         if pred.status == "ok":
             n_succeeded += 1
             ranking = list(pred.ranked_services)
-            ranked_lists.append(ranking)
-            if not ranking or ranking[0] != case.root_cause_service:
-                n_wrong_top1 += 1
+            if valid_gt:
+                truths.append(gt_service)
+                ranked_lists.append(ranking)
+                succeeded_truths.append(gt_service)
+                succeeded_ranked_lists.append(ranking)
+                if not ranking or ranking[0] != gt_service:
+                    n_wrong_top1 += 1
+            else:
+                n_scoring_failed += 1
         elif pred.status == "invalid_output":
             n_invalid_output += 1
-            ranked_lists.append([])
+            if valid_gt:
+                truths.append(gt_service)
+                ranked_lists.append([])
+            else:
+                n_scoring_failed += 1
         elif pred.status == "timeout":
             n_timeout += 1
-            ranked_lists.append([])
+            if valid_gt:
+                truths.append(gt_service)
+                ranked_lists.append([])
+            else:
+                n_scoring_failed += 1
         else:
             n_error += 1
-            ranked_lists.append([])
+            if valid_gt:
+                truths.append(gt_service)
+                ranked_lists.append([])
+            else:
+                n_scoring_failed += 1
 
         if known_event_ids_by_case is not None and case.case_id in known_event_ids_by_case:
             known = set(known_event_ids_by_case[case.case_id])
@@ -579,7 +626,13 @@ def rca_evaluation_metrics(
                 if cited_id not in known:
                     n_invalid_citations += 1
 
-    ranking_scores = ranked_root_cause_metrics(ranked_lists, truths, ks=ks)
+    n_scored = len(truths)
+    ranking_scores = ranked_root_cause_metrics(ranked_lists, truths, ks=ks) if n_scored else None
+    succeeded_scores = (
+        ranked_root_cause_metrics(succeeded_ranked_lists, succeeded_truths, ks=(1,))
+        if succeeded_truths
+        else None
+    )
     n_failed = n_incidents - n_succeeded
     invalid_citation_rate = (
         (n_invalid_citations / n_citations_total)
@@ -596,13 +649,33 @@ def rca_evaluation_metrics(
         "n_timeout": n_timeout,
         "n_error": n_error,
         "n_missing": n_missing,
+        "n_scored": n_scored,
+        "n_scoring_failed": n_scoring_failed,
+        "n_missing_ground_truth": n_missing_ground_truth,
+        "missing_ground_truth_case_ids": extra_preds,
+        "prediction_success_rate": n_succeeded / n_incidents,
+        "prediction_failure_rate": n_failed / n_incidents,
         "failed_prediction_rate": n_failed / n_incidents,
         "invalid_prediction_rate": n_invalid_output / n_incidents,
         "schema_failure_rate": n_invalid_output / n_incidents,
-        "top_1_accuracy": ranking_scores["top_1_accuracy"],
-        "top_k_accuracy": ranking_scores["top_k_accuracy"],
-        "recall_at_k": ranking_scores["recall_at_k"],
-        "mean_reciprocal_rank": ranking_scores["mean_reciprocal_rank"],
+        "top_1_accuracy": ranking_scores["top_1_accuracy"] if ranking_scores else None,
+        "top_k_accuracy": (
+            ranking_scores["top_k_accuracy"]
+            if ranking_scores
+            else {str(k): None for k in ks}
+        ),
+        "recall_at_k": (
+            ranking_scores["recall_at_k"]
+            if ranking_scores
+            else {str(k): None for k in ks}
+        ),
+        "mean_reciprocal_rank": ranking_scores["mean_reciprocal_rank"] if ranking_scores else None,
+        "top_1_accuracy_on_succeeded": (
+            succeeded_scores["top_1_accuracy"] if succeeded_scores else None
+        ),
+        "mean_reciprocal_rank_on_succeeded": (
+            succeeded_scores["mean_reciprocal_rank"] if succeeded_scores else None
+        ),
         "invalid_citation_rate": invalid_citation_rate,
         "n_citations_total": n_citations_total,
         "n_invalid_citations": n_invalid_citations,
