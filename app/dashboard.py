@@ -87,6 +87,23 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
         "Available" if (snapshot.llm_status and snapshot.llm_status.llm_available) else "Blocked",
     )
 
+    st.subheader("Evaluation Case & Failure Overview")
+    ec1, ec2, ec3, ec4, ec5, ec6, ec7 = st.columns(7)
+    ec1.metric("Total Cases", _fmt_metric(overview.get("total_eval_cases"), decimals=0))
+    ec2.metric("Pred Succeeded", _fmt_metric(overview.get("total_predictions_succeeded"), decimals=0))
+    ec3.metric("Pred Failed", _fmt_metric(overview.get("total_predictions_failed"), decimals=0))
+    ec4.metric("Cases Scored", _fmt_metric(overview.get("total_cases_scored"), decimals=0))
+    ec5.metric("Scoring Failed", _fmt_metric(overview.get("total_scoring_failures"), decimals=0))
+    succ_rate = overview.get("overall_prediction_success_rate")
+    fail_rate = overview.get("overall_prediction_failure_rate")
+    ec6.metric("Pred Success Rate", f"{succ_rate * 100:.1f}%" if succ_rate is not None else "N/A")
+    ec7.metric("Pred Failure Rate", f"{fail_rate * 100:.1f}%" if fail_rate is not None else "N/A")
+    st.caption(
+        "Denominators: Prediction Success/Failure Rates divide by total intended evaluation cases (`n_incidents`). "
+        "RCA Top-1/Top-3/MRR divide by scored cases (`n_scored`, where failed predictions with valid ground truth score 0.0). "
+        "Scoring failures and missing ground truth are tracked separately in `n_scoring_failed`."
+    )
+
     # ------------------------------------------------------------------
     # 2. Baseline Comparison
     # ------------------------------------------------------------------
@@ -102,10 +119,16 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
                 "Status": e.status,
                 "Dataset": e.dataset_name or "unknown",
                 "Synthetic?": e.is_synthetic,
+                "Cases": rca.get("n_incidents"),
+                "Succeeded": rca.get("n_succeeded"),
+                "Failed": rca.get("n_failed"),
+                "Scored": rca.get("n_scored"),
+                "Scoring Failed": rca.get("n_scoring_failed"),
+                "Pred Success Rate": rca.get("prediction_success_rate"),
+                "Pred Failure Rate": rca.get("prediction_failure_rate"),
                 "Top-1": rca.get("top_1_accuracy"),
                 "Top-3": (rca.get("top_k_accuracy") or {}).get("3"),
                 "MRR": rca.get("mean_reciprocal_rank"),
-                "Failed": rca.get("n_failed"),
             })
         df_rca = pd.DataFrame(rows)
         st.dataframe(df_rca, use_container_width=True)
@@ -126,6 +149,23 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
                 title="Executed RCA Baseline Comparison (Synthetic/Evaluated Runs)",
             )
             st.plotly_chart(fig, use_container_width=True)
+        rate_df = df_rca.dropna(subset=["Pred Success Rate", "Pred Failure Rate"])
+        if not rate_df.empty:
+            melted_rates = rate_df.melt(
+                id_vars=["Experiment ID", "Baseline"],
+                value_vars=["Pred Success Rate", "Pred Failure Rate"],
+                var_name="Rate",
+                value_name="Value",
+            )
+            fig_rates = px.bar(
+                melted_rates,
+                x="Experiment ID",
+                y="Value",
+                color="Rate",
+                barmode="group",
+                title="Prediction Success vs. Failure Rate (Denominator = Total Intended Cases)",
+            )
+            st.plotly_chart(fig_rates, use_container_width=True)
     else:
         st.info("No executed RCA baseline runs found. Registered baselines: " + ", ".join(snapshot.registered_rca_baselines))
 
@@ -329,6 +369,26 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
         chosen_id = st.selectbox("Inspect experiment", options=[e.experiment_id for e in filtered])
         chosen_exp = next((e for e in filtered if e.experiment_id == chosen_id), None)
         if chosen_exp:
+            if chosen_exp.case_load_warning:
+                st.warning(chosen_exp.case_load_warning)
+            if chosen_exp.case_outcomes:
+                st.subheader(f"Per-Case Results — {chosen_exp.experiment_id}")
+                st.dataframe(
+                    pd.DataFrame([
+                        {
+                            "Case ID": c.get("case_id"),
+                            "Status": c.get("status"),
+                            "Top-1 Service": c.get("top_1_service"),
+                            "Ranked Services": ", ".join(c.get("ranked_services") or []),
+                            "Error Type": c.get("error_type"),
+                            "Error Message": c.get("error_message"),
+                            "Scoring Status": c.get("scoring_status"),
+                            "Latency (ms)": c.get("latency_ms"),
+                        }
+                        for c in chosen_exp.case_outcomes
+                    ]),
+                    use_container_width=True,
+                )
             with st.expander("Experiment details & manifest", expanded=False):
                 st.json({
                     "experiment_id": chosen_exp.experiment_id,

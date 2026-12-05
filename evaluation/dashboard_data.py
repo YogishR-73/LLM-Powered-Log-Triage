@@ -73,6 +73,8 @@ class ExperimentRecord:
     verification: dict[str, Any] | None
     error_message: str | None
     raw_manifest: dict[str, Any] | None
+    case_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    case_load_warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +179,169 @@ def _safe_verify_run(run_dir: Path) -> dict[str, Any]:
         return {"ok": False, "n_hashes_checked": 0, "n_hashes_ok": 0, "n_hash_failures": 0, "error": str(exc), "checks": []}
 
 
+def _normalize_rca_metrics(raw_rca: dict[str, Any]) -> dict[str, Any]:
+    """Normalize RCA metrics for both Phase 3+ and older artifacts without fabricating missing fields."""
+    rca = dict(raw_rca)
+    n_incidents = rca.get("n_incidents")
+    n_succeeded = rca.get("n_succeeded")
+    n_failed = rca.get("n_failed")
+
+    if (
+        rca.get("prediction_success_rate") is None
+        and isinstance(n_incidents, int)
+        and n_incidents > 0
+        and isinstance(n_succeeded, int)
+    ):
+        rca["prediction_success_rate"] = n_succeeded / n_incidents
+
+    if rca.get("prediction_failure_rate") is None:
+        if rca.get("failed_prediction_rate") is not None:
+            rca["prediction_failure_rate"] = rca["failed_prediction_rate"]
+        elif isinstance(n_incidents, int) and n_incidents > 0 and isinstance(n_failed, int):
+            rca["prediction_failure_rate"] = n_failed / n_incidents
+
+    return rca
+
+
+def _sanitize_dashboard_error(msg: Any, *, max_len: int = 200) -> str | None:
+    if msg is None:
+        return None
+    cleaned = " ".join(str(msg).split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def _load_case_outcomes(
+    exp_dir: Path,
+    root: Path,
+    eval_summary: dict[str, Any] | None,
+    rca_metrics: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Load per-case prediction outcomes and scoring status safely from artifacts."""
+    missing_gt_ids = set(rca_metrics.get("missing_ground_truth_case_ids") or [])
+    has_scoring_info = "n_scored" in rca_metrics
+
+    def _scoring_status(case_id: str, pred_status: str) -> str:
+        if case_id in missing_gt_ids:
+            return "missing_ground_truth"
+        if pred_status == "corrupted":
+            return "not_scored"
+        if has_scoring_info:
+            return "scored"
+        return "unknown"
+
+    preds_jsonl = exp_dir / "predictions.jsonl"
+    if preds_jsonl.is_file():
+        if not _is_within(preds_jsonl, root):
+            return [], f"Path escapes artifact root: {preds_jsonl}"
+        try:
+            raw_lines = preds_jsonl.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            return [], f"Failed to read predictions.jsonl: {exc}"
+
+        non_empty = [line for line in raw_lines if line.strip()]
+        if non_empty:
+            outcomes: list[dict[str, Any]] = []
+            malformed_count = 0
+            for idx, line in enumerate(non_empty, start=1):
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    malformed_count += 1
+                    outcomes.append({
+                        "case_id": f"<malformed_line_{idx}>",
+                        "status": "corrupted",
+                        "top_1_service": None,
+                        "ranked_services": [],
+                        "error_type": "MalformedPredictionJSON",
+                        "error_message": _sanitize_dashboard_error(exc.msg),
+                        "scoring_status": "not_scored",
+                        "latency_ms": None,
+                    })
+                    continue
+                if not isinstance(item, dict):
+                    malformed_count += 1
+                    outcomes.append({
+                        "case_id": f"<malformed_line_{idx}>",
+                        "status": "corrupted",
+                        "top_1_service": None,
+                        "ranked_services": [],
+                        "error_type": "MalformedPredictionRecord",
+                        "error_message": "Prediction record must be a JSON object",
+                        "scoring_status": "not_scored",
+                        "latency_ms": None,
+                    })
+                    continue
+                case_id = str(item.get("case_id") or f"<missing_case_id_{idx}>")
+                status = str(item.get("status") or "unknown")
+                ranked = item.get("ranked_services") if isinstance(item.get("ranked_services"), list) else []
+                outcomes.append({
+                    "case_id": case_id,
+                    "status": status,
+                    "top_1_service": ranked[0] if ranked else None,
+                    "ranked_services": ranked,
+                    "error_type": item.get("error_type"),
+                    "error_message": _sanitize_dashboard_error(item.get("error_message")),
+                    "scoring_status": _scoring_status(case_id, status),
+                    "latency_ms": item.get("latency_ms"),
+                })
+            warning = (
+                f"{malformed_count} malformed record(s) in predictions.jsonl"
+                if malformed_count
+                else None
+            )
+            return outcomes, warning
+
+    eval_json, eval_err = _read_json_safe(exp_dir / "evaluation.json", root)
+    if isinstance(eval_json, dict) and isinstance(eval_json.get("predictions"), list):
+        outcomes = []
+        for idx, item in enumerate(eval_json["predictions"], start=1):
+            if not isinstance(item, dict):
+                continue
+            case_id = str(item.get("case_id") or f"<missing_case_id_{idx}>")
+            status = str(item.get("status") or "unknown")
+            ranked = item.get("ranked_services") if isinstance(item.get("ranked_services"), list) else []
+            outcomes.append({
+                "case_id": case_id,
+                "status": status,
+                "top_1_service": ranked[0] if ranked else None,
+                "ranked_services": ranked,
+                "error_type": item.get("error_type"),
+                "error_message": _sanitize_dashboard_error(item.get("error_message")),
+                "scoring_status": _scoring_status(case_id, status),
+                "latency_ms": item.get("latency_ms"),
+            })
+        return outcomes, None
+    if eval_err and (exp_dir / "evaluation.json").is_file():
+        return [], eval_err
+
+    if isinstance(eval_summary, dict) and isinstance(eval_summary.get("case_statuses"), list):
+        outcomes = []
+        for item in eval_summary["case_statuses"]:
+            if not isinstance(item, dict):
+                continue
+            case_id = str(item.get("case_id") or "unknown")
+            status = str(item.get("status") or "unknown")
+            outcomes.append({
+                "case_id": case_id,
+                "status": status,
+                "top_1_service": None,
+                "ranked_services": [],
+                "error_type": item.get("error_type"),
+                "error_message": None,
+                "scoring_status": _scoring_status(case_id, status),
+                "latency_ms": None,
+            })
+        return outcomes, None
+
+    if preds_jsonl.is_file():
+        return [], "predictions.jsonl is empty"
+    return [], None
+
+
 def _parse_phase3_or_phase4_experiment(exp_dir: Path, root: Path) -> ExperimentRecord:
     manifest_data, err = _read_json_safe(exp_dir / "manifest.json", root)
     verification = _safe_verify_experiment(exp_dir)
@@ -245,15 +410,27 @@ def _parse_phase3_or_phase4_experiment(exp_dir: Path, root: Path) -> ExperimentR
     )
 
     eval_summary = manifest_data.get("evaluation_summary")
+    if not isinstance(eval_summary, dict) and (exp_dir / "summary.json").is_file():
+        fallback_summary, _ = _read_json_safe(exp_dir / "summary.json", root)
+        if isinstance(fallback_summary, dict):
+            eval_summary = fallback_summary
+
     metrics: dict[str, Any] = {}
     if isinstance(eval_summary, dict):
         if isinstance(eval_summary.get("rca_metrics"), dict):
-            metrics["rca_metrics"] = eval_summary["rca_metrics"]
+            metrics["rca_metrics"] = _normalize_rca_metrics(eval_summary["rca_metrics"])
         if isinstance(eval_summary.get("efficiency_metrics"), dict):
             metrics["efficiency_metrics"] = eval_summary["efficiency_metrics"]
         for k in ("n_events", "n_failures", "n_unique_templates", "n_clusters", "wall_time_ms", "skipped"):
             if k in eval_summary:
                 metrics[k] = eval_summary[k]
+
+    case_outcomes, case_load_warning = _load_case_outcomes(
+        exp_dir,
+        root,
+        eval_summary if isinstance(eval_summary, dict) else None,
+        metrics.get("rca_metrics", {}),
+    )
 
     err_obj = manifest_data.get("error")
     err_msg = None
@@ -280,6 +457,8 @@ def _parse_phase3_or_phase4_experiment(exp_dir: Path, root: Path) -> ExperimentR
         verification=verification,
         error_message=err_msg,
         raw_manifest=manifest_data,
+        case_outcomes=case_outcomes,
+        case_load_warning=case_load_warning,
     )
 
 
@@ -572,6 +751,19 @@ def compute_overview_counts(snapshot: DashboardSnapshot) -> dict[str, Any]:
     exps = snapshot.experiments
     verified_ok = sum(1 for e in exps if e.verification and e.verification.get("ok") is True)
     verified_failed = sum(1 for e in exps if e.verification and e.verification.get("ok") is False)
+
+    rca_list = [
+        e.metrics["rca_metrics"]
+        for e in exps
+        if isinstance(e.metrics.get("rca_metrics"), dict)
+    ]
+    total_eval_cases = sum(r["n_incidents"] for r in rca_list if isinstance(r.get("n_incidents"), int))
+    total_succeeded = sum(r["n_succeeded"] for r in rca_list if isinstance(r.get("n_succeeded"), int))
+    total_failed = sum(r["n_failed"] for r in rca_list if isinstance(r.get("n_failed"), int))
+
+    scored_vals = [r["n_scored"] for r in rca_list if isinstance(r.get("n_scored"), int)]
+    scoring_fail_vals = [r["n_scoring_failed"] for r in rca_list if isinstance(r.get("n_scoring_failed"), int)]
+
     return {
         "total_experiments": len(exps),
         "completed": sum(1 for e in exps if e.status == "completed"),
@@ -581,4 +773,15 @@ def compute_overview_counts(snapshot: DashboardSnapshot) -> dict[str, Any]:
         "verified_ok": verified_ok,
         "verified_failed": verified_failed,
         "dataset_classification": snapshot.dataset_classification,
+        "total_eval_cases": total_eval_cases if rca_list else None,
+        "total_predictions_succeeded": total_succeeded if rca_list else None,
+        "total_predictions_failed": total_failed if rca_list else None,
+        "total_cases_scored": sum(scored_vals) if scored_vals else None,
+        "total_scoring_failures": sum(scoring_fail_vals) if scoring_fail_vals else None,
+        "overall_prediction_success_rate": (
+            (total_succeeded / total_eval_cases) if (rca_list and total_eval_cases > 0) else None
+        ),
+        "overall_prediction_failure_rate": (
+            (total_failed / total_eval_cases) if (rca_list and total_eval_cases > 0) else None
+        ),
     }

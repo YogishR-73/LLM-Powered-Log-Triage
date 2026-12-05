@@ -812,3 +812,35 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - `evaluation/dashboard_data.py` and `app/dashboard.py` have not yet been updated to surface `n_scoring_failed`, `prediction_success_rate`, `error_type`, or `case_statuses` (deferred to Phase 4).
 9. **Phase 4 Handoff:**
    - Proceed to **Phase 4** (dashboard integration) using the new `EvaluationSummary`, `rca_evaluation_metrics`, `IncidentPrediction.error_type`, and `summary.json["case_statuses"]` fields while keeping backward compatibility with older manifests.
+
+
+### 2026-12-05 20:26 IST — Phase 4: Dashboard Integration for Evaluation and Failure Metrics — COMPLETE
+
+1. **Workspace, Branch & Base Commits:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commits verified in history: `ed3a8dc` (Phase 1), `a3952f4` (Phase 2), `a400f54` (Phase 3).
+2. **Phase 4 Status:** **COMPLETE** (Phase 5 benchmark expansion not started).
+3. **Existing Dashboard Architecture & Data Sources:**
+   - Read-only artifact discovery and normalization in `evaluation/dashboard_data.py` (`load_dashboard_snapshot()`, `compute_overview_counts()`, `filter_experiments()`), feeding the Streamlit + Plotly UI in `app/dashboard.py` (`render_dashboard()`).
+   - Reads `manifest.json`, `summary.json`, `evaluation.json`, `predictions.jsonl`, `robustness_results.json`, `performance_results.json`, and `checksums.json` under `TRIAGE_ARTIFACT_ROOT` without mutating artifacts.
+4. **Data Integration Changes (`evaluation/dashboard_data.py`):**
+   - Added `case_outcomes` and `case_load_warning` fields (defaulted for backward compatibility) to `ExperimentRecord`.
+   - Added `_normalize_rca_metrics()` to preserve `n_incidents`, `n_succeeded`, `n_failed`, `n_scored`, `n_scoring_failed`, `n_missing_ground_truth`, `prediction_success_rate`, `prediction_failure_rate`, and legacy `failed_prediction_rate` without fabricating missing values as `0`.
+   - Added `_load_case_outcomes()` to load per-case predictions from `predictions.jsonl` (with fallback to `evaluation.json` and `summary.json["case_statuses"]`), preserve `case_id`, `status`, `top_1_service`, `ranked_services`, `error_type`, sanitized `error_message`, `scoring_status` (`scored`, `missing_ground_truth`, `not_scored`, `unknown`), and `latency_ms`, and flag empty or malformed JSONL records as warnings/corrupted entries rather than silent successes.
+   - Extended `compute_overview_counts()` with `total_eval_cases`, `total_predictions_succeeded`, `total_predictions_failed`, `total_cases_scored`, `total_scoring_failures`, `overall_prediction_success_rate`, and `overall_prediction_failure_rate`.
+5. **UI Changes (`app/dashboard.py`):**
+   - **Section 1 (`1. Overview`):** Added `Evaluation Case & Failure Overview` metrics (`Total Cases`, `Pred Succeeded`, `Pred Failed`, `Cases Scored`, `Scoring Failed`, `Pred Success Rate`, `Pred Failure Rate`) and explicit denominator documentation.
+   - **Section 2 (`2. Baseline Comparison`):** Added `Cases`, `Succeeded`, `Failed`, `Scored`, `Scoring Failed`, `Pred Success Rate`, and `Pred Failure Rate` columns plus a `Prediction Success vs. Failure Rate` bar chart, keeping partial-failure and complete-failure runs visible.
+   - **Section 6 (`6. Experiment History`):** Added `Per-Case Results` inspector table displaying `Case ID`, `Status`, `Top-1 Service`, `Ranked Services`, `Error Type`, sanitized `Error Message`, `Scoring Status`, and `Latency (ms)`, plus `case_load_warning` alerts.
+6. **Files Modified:**
+   - `evaluation/dashboard_data.py`, `app/dashboard.py`, `tests/test_phase5_dashboard.py`, `AGENTS.md`.
+7. **Tests Added & Exact Results (`.venv312`, Python 3.12.10):**
+   - Added `test_dashboard_loads_complete_partial_and_all_failure_experiments` and `test_dashboard_legacy_empty_and_malformed_prediction_artifacts` in `tests/test_phase5_dashboard.py`.
+   - Focused dashboard tests (`.\.venv312\Scripts\python.exe -m pytest tests/test_phase5_dashboard.py -v`): **7 passed in 17.29s**.
+   - Full suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **508 passed, 1 skipped, 1 warning in 26.82s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check`: exit `0`.
+8. **Known Limitations:**
+   - Existing pre-Phase-3 artifacts under `artifacts/` lack `n_scored`/`n_scoring_failed` fields; the dashboard displays them as `None`/`N/A` rather than fabricating zeros.
+9. **Phase 5 Handoff:**
+   - Proceed to **Phase 5** (benchmark expansion) when authorized, without weakening Phase 1–4 safeguards.
