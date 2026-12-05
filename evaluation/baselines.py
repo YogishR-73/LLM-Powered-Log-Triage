@@ -1,8 +1,8 @@
 """Deterministic non-LLM RCA baselines and pending LLM baseline specifications.
 
 Operational baselines in this module implement ``evaluation.pipeline_adapter.TriageAdapter``
-so they can be evaluated fairly against the same ``IncidentCase`` inputs and
-``EvaluationResult`` schema.
+so they can be evaluated fairly against the same label-free ``IncidentInput`` inputs
+and ``EvaluationResult`` schema.
 
 The research-protocol LLM baselines (B1 Direct LLM, B2 Semantic-Only LLM,
 B3 Evidence-Grounded LLM) remain BLOCKED until Member 3 completes ``src/llm/``,
@@ -18,7 +18,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from evaluation.schemas import IncidentCase, IncidentPrediction, ModelConfigSnapshot
+from evaluation.pipeline_adapter import ensure_incident_input
+from evaluation.schemas import (
+    GroundTruth,
+    IncidentCase,
+    IncidentInput,
+    IncidentPrediction,
+    ModelConfigSnapshot,
+)
 from src.log_intelligence import IngestConfig, ingest_lines
 
 _SEVERITY_WEIGHTS: dict[str, float] = {
@@ -51,14 +58,40 @@ class MajorityServiceBaseline:
 
     def __init__(
         self,
-        train_cases: Sequence[IncidentCase] = (),
+        train_cases: Sequence[GroundTruth | IncidentCase] = (),
         *,
         method_name: str = "baseline_majority_service",
     ) -> None:
+        if not train_cases:
+            raise ValueError(
+                "MajorityServiceBaseline requires a non-empty training split (split='train'); "
+                "cannot fit on empty training data."
+            )
+        non_train = [case.case_id for case in train_cases if case.split != "train"]
+        if non_train:
+            raise ValueError(
+                "MajorityServiceBaseline must fit exclusively on split='train' cases; "
+                f"received non-train cases: {non_train}"
+            )
+        train_ids = [case.case_id for case in train_cases]
+        if len(set(train_ids)) != len(train_ids):
+            raise ValueError("MajorityServiceBaseline train_cases must have unique case_id values")
+
         self._method_name = method_name
+        self._train_case_ids: tuple[str, ...] = tuple(train_ids)
         self._counts: Counter[str] = Counter(
             case.root_cause_service for case in train_cases
         )
+
+    @property
+    def train_case_ids(self) -> tuple[str, ...]:
+        """Return the exact training case IDs used to fit this baseline."""
+        return self._train_case_ids
+
+    @property
+    def class_counts(self) -> dict[str, int]:
+        """Return a copy of the fitted training-split root-cause counts."""
+        return dict(self._counts)
 
     def config_snapshot(self) -> ModelConfigSnapshot:
         return ModelConfigSnapshot(
@@ -66,10 +99,14 @@ class MajorityServiceBaseline:
             provider="deterministic_baseline",
             model_name="majority_service",
             model_version="1.0",
-            extra_params={"n_train_cases": sum(self._counts.values())},
+            extra_params={
+                "n_train_cases": sum(self._counts.values()),
+                "train_case_ids": list(self._train_case_ids),
+            },
         )
 
-    def run_case(self, case: IncidentCase) -> IncidentPrediction:
+    def run_case(self, case: IncidentInput) -> IncidentPrediction:
+        case = ensure_incident_input(case)
         t0 = time.perf_counter()
         ranked = sorted(
             case.candidate_services,
@@ -101,7 +138,8 @@ class FirstErrorTimestampBaseline:
             model_version="1.0",
         )
 
-    def run_case(self, case: IncidentCase) -> IncidentPrediction:
+    def run_case(self, case: IncidentInput) -> IncidentPrediction:
+        case = ensure_incident_input(case)
         t0 = time.perf_counter()
         ingest = ingest_lines(case.log_lines, source_name=case.case_id, config=IngestConfig())
         candidate_set = set(case.candidate_services)
@@ -178,7 +216,8 @@ class KeywordSeverityHeuristicBaseline:
             },
         )
 
-    def run_case(self, case: IncidentCase) -> IncidentPrediction:
+    def run_case(self, case: IncidentInput) -> IncidentPrediction:
+        case = ensure_incident_input(case)
         t0 = time.perf_counter()
         ingest = ingest_lines(case.log_lines, source_name=case.case_id, config=IngestConfig())
         scores: dict[str, float] = {svc: 0.0 for svc in case.candidate_services}

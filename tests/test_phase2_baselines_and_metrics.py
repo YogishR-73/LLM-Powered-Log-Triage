@@ -22,7 +22,7 @@ from evaluation.metrics import (
     rca_evaluation_metrics,
 )
 from evaluation.pipeline_adapter import evaluate_fixture_with_adapter
-from evaluation.schemas import IncidentCase, IncidentPrediction, TokenUsageRecord
+from evaluation.schemas import IncidentCase, IncidentPrediction, SplitName, TokenUsageRecord
 from src.evidence import (
     CandidateEvidence,
     EventSnapshot,
@@ -79,10 +79,16 @@ def test_shuffled_clustering_baseline_is_deterministic_with_fixed_seed() -> None
 # ---------------------------------------------------------------------------
 
 
-def _make_case(case_id: str, root_cause: str, candidates: list[str] | None = None) -> IncidentCase:
+def _make_case(
+    case_id: str,
+    root_cause: str,
+    candidates: list[str] | None = None,
+    *,
+    split: str = "test",
+) -> IncidentCase:
     return IncidentCase(
         case_id=case_id,
-        split="test",
+        split=split,  # type: ignore[arg-type]
         root_cause_service=root_cause,
         candidate_services=candidates or ["database", "api", "cache", "auth"],
         log_lines=[f"2026-10-11 10:00:00 [ERROR] {root_cause}: failure"],
@@ -334,13 +340,30 @@ def test_deterministic_rca_baselines_on_synthetic_fixture() -> None:
     # Test MajorityServiceBaseline with a clear training majority (api=2, db=1)
     # where candidate_services puts 'db' first to verify frequency beats input order.
     train_cases = [
-        _make_case("t1", "api", ["db", "api"]),
-        _make_case("t2", "api", ["db", "api"]),
-        _make_case("t3", "db", ["db", "api"]),
+        _make_case("t1", "api", ["db", "api"], split="train").to_ground_truth(),
+        _make_case("t2", "api", ["db", "api"], split="train").to_ground_truth(),
+        _make_case("t3", "db", ["db", "api"], split="train").to_ground_truth(),
     ]
     maj = MajorityServiceBaseline(train_cases=train_cases)
-    pred = maj.run_case(_make_case("eval1", "db", ["db", "api"]))
+    eval_case = _make_case("eval1", "db", ["db", "api"], split="test")
+    pred = maj.run_case(eval_case.to_input())
     assert pred.ranked_services == ["api", "db"]
+    assert maj.train_case_ids == ("t1", "t2", "t3")
+    assert maj.class_counts == {"api": 2, "db": 1}
+
+    # Reject empty, non-train, or IncidentCase inputs to baselines
+    with pytest.raises(ValueError, match="non-empty training split"):
+        MajorityServiceBaseline(train_cases=[])
+    with pytest.raises(ValueError, match="exclusively on split='train'"):
+        MajorityServiceBaseline(train_cases=[_make_case("e1", "api", split="test")])
+    with pytest.raises(ValueError, match="exclusively on split='train'"):
+        MajorityServiceBaseline(train_cases=[_make_case("s1", "api", split="smoke")])
+    with pytest.raises(TypeError, match="IncidentInput only"):
+        maj.run_case(eval_case)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="IncidentInput only"):
+        first_err.run_case(eval_case)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="IncidentInput only"):
+        kw_sev.run_case(eval_case)  # type: ignore[arg-type]
 
 
 def test_pending_llm_baselines_are_explicitly_blocked() -> None:

@@ -42,10 +42,11 @@ from evaluation.baselines import (
     MajorityServiceBaseline,
     build_pending_rca_baseline,
 )
-from evaluation.dataset_loader import load_rca_fixture
+from evaluation.dataset_loader import audit_rca_labels, load_rca_fixture, validate_dataset_splits
 from evaluation.metrics import efficiency_summary, rca_evaluation_metrics
 from evaluation.pipeline_adapter import TriageAdapter, evaluate_fixture_with_adapter
 from evaluation.schemas import (
+    GroundTruth,
     IncidentCase,
     IncidentPrediction,
     SplitName,
@@ -258,7 +259,7 @@ def generate_experiment_id(prefix: str) -> str:
 def _build_rca_adapter(
     target_name: str,
     *,
-    train_cases: list[IncidentCase] | None = None,
+    train_cases: list[GroundTruth | IncidentCase] | None = None,
 ) -> TriageAdapter:
     if target_name in PENDING_RCA_BASELINES:
         build_pending_rca_baseline(target_name)
@@ -385,38 +386,58 @@ def run_rca_experiment(
         }
 
     try:
-        fixture, audit = load_rca_fixture(dataset_file, split=config.split)
+        full_fixture, full_audit = load_rca_fixture(dataset_file, split=None)
+        require_train = adapter_override is None and config.target_name == "majority_service"
+        train_cases, eval_cases, resolved_eval_split = validate_dataset_splits(
+            full_fixture,
+            require_train=require_train,
+            eval_split=config.split,
+        )
+        eval_fixture = full_fixture.model_copy(update={"cases": eval_cases})
+        eval_audit = audit_rca_labels(eval_fixture, dataset_sha256=full_audit.dataset_sha256)
+        train_case_ids = [c.case_id for c in train_cases]
+        eval_case_ids = [c.case_id for c in eval_cases]
+
         dataset_meta.update(
             {
-                "dataset_name": fixture.dataset_name,
-                "dataset_version": fixture.dataset_version,
-                "is_synthetic": fixture.is_synthetic,
-                "n_cases": audit.n_cases,
-                "split_counts": audit.split_counts,
-                "root_cause_service_counts": audit.root_cause_service_counts,
-                "dataset_sha256": audit.dataset_sha256,
+                "dataset_name": full_fixture.dataset_name,
+                "dataset_version": full_fixture.dataset_version,
+                "is_synthetic": full_fixture.is_synthetic,
+                "n_cases": eval_audit.n_cases,
+                "n_total_dataset_cases": full_audit.n_cases,
+                "split_counts": full_audit.split_counts,
+                "eval_split_counts": eval_audit.split_counts,
+                "train_split": "train" if train_cases else None,
+                "eval_split": resolved_eval_split,
+                "train_case_ids": train_case_ids,
+                "eval_case_ids": eval_case_ids,
+                "root_cause_service_counts": eval_audit.root_cause_service_counts,
+                "dataset_sha256": full_audit.dataset_sha256,
             }
         )
         log_lines.append(
-            f"Loaded dataset={fixture.dataset_name} v={fixture.dataset_version} "
-            f"is_synthetic={fixture.is_synthetic} n_cases={audit.n_cases}"
+            f"Loaded dataset={full_fixture.dataset_name} v={full_fixture.dataset_version} "
+            f"is_synthetic={full_fixture.is_synthetic} train_cases={len(train_case_ids)} "
+            f"eval_cases={len(eval_case_ids)} eval_split={resolved_eval_split}"
         )
 
+        train_truths: list[GroundTruth | IncidentCase] = [c.to_ground_truth() for c in train_cases]
         adapter = adapter_override or _build_rca_adapter(
             config.target_name,
-            train_cases=list(fixture.cases),
+            train_cases=train_truths,
         )
         baseline_meta["model_config_snapshot"] = adapter.config_snapshot().model_dump(mode="json")
 
         result = evaluate_fixture_with_adapter(
-            fixture,
+            eval_fixture,
             adapter,
             run_id=exp_id,
-            dataset_sha256=audit.dataset_sha256,
+            dataset_sha256=full_audit.dataset_sha256,
         )
+        eval_truths = [c.to_ground_truth() for c in eval_fixture.cases]
         rca_metrics = rca_evaluation_metrics(
             result.predictions,
-            fixture.cases,
+            eval_truths,
             ks=tuple(config.ks),
         )
         eff_metrics = efficiency_summary(result.predictions)
@@ -439,7 +460,7 @@ def run_rca_experiment(
 
         eval_summary = {
             "status": status,
-            "is_synthetic": fixture.is_synthetic,
+            "is_synthetic": full_fixture.is_synthetic,
             "rca_metrics": rca_metrics,
             "efficiency_metrics": eff_metrics,
         }

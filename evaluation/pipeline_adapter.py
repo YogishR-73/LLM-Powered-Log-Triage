@@ -16,19 +16,30 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from typing import Protocol
+from typing import Any, Protocol
 
 from evaluation.metrics import latency_summary_ms, ranked_root_cause_metrics
 from evaluation.schemas import (
     DatasetMetadata,
     EvaluationResult,
     EvaluationSummary,
-    IncidentCase,
+    GroundTruth,
+    IncidentInput,
     IncidentPrediction,
     ModelConfigSnapshot,
     RCADatasetFixture,
 )
 from src.log_intelligence import IngestConfig, ingest_lines
+
+
+def ensure_incident_input(case: Any) -> IncidentInput:
+    """Enforce at runtime that predictors only receive label-free IncidentInput."""
+    if not isinstance(case, IncidentInput):
+        raise TypeError(
+            f"Predictors must accept IncidentInput only, got {type(case).__name__}. "
+            "Ground-truth fields must never be passed to run_case()."
+        )
+    return case
 
 
 class TriageAdapter(Protocol):
@@ -38,8 +49,8 @@ class TriageAdapter(Protocol):
         """Return model/method configuration metadata for manifest capture."""
         ...
 
-    def run_case(self, case: IncidentCase) -> IncidentPrediction:
-        """Execute triage on a single IncidentCase and return an IncidentPrediction."""
+    def run_case(self, case: IncidentInput) -> IncidentPrediction:
+        """Execute triage on a label-free IncidentInput and return an IncidentPrediction."""
         ...
 
 
@@ -65,7 +76,8 @@ class MockTriageAdapter:
             extra_params={"note": "Phase 1 contract verification mock; not an LLM or RCA baseline."},
         )
 
-    def run_case(self, case: IncidentCase) -> IncidentPrediction:
+    def run_case(self, case: IncidentInput) -> IncidentPrediction:
+        case = ensure_incident_input(case)
         t0 = time.perf_counter()
         ingest = ingest_lines(case.log_lines, source_name=case.case_id, config=IngestConfig())
         error_counts: dict[str, int] = {svc: 0 for svc in case.candidate_services}
@@ -103,15 +115,19 @@ def evaluate_fixture_with_adapter(
     """Run an adapter over all cases in a validated fixture and build an EvaluationResult."""
     predictions: list[IncidentPrediction] = []
     ranked_preds: list[list[str]] = []
-    truths: list[str] = []
+    ground_truths: list[GroundTruth] = []
     latencies: list[float] = []
 
     for case in fixture.cases:
-        pred = adapter.run_case(case)
+        case_input = case.to_input()
+        truth = case.to_ground_truth()
+        pred = adapter.run_case(case_input)
         predictions.append(pred)
         latencies.append(pred.latency_ms)
-        truths.append(case.root_cause_service)
+        ground_truths.append(truth)
         ranked_preds.append(pred.ranked_services if pred.status == "ok" else [])
+
+    truths = [truth.root_cause_service for truth in ground_truths]
 
     n_total = len(predictions)
     n_failed = sum(1 for p in predictions if p.status != "ok")

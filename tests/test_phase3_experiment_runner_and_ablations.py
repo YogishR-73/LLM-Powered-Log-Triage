@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from evaluation.schemas import IncidentCase, IncidentPrediction, ModelConfigSnapshot
+from evaluation.schemas import IncidentInput, IncidentPrediction, ModelConfigSnapshot
 from experiments.rca_experiment_runner import (
     MANIFEST_SCHEMA_VERSION,
     ExperimentConfig,
@@ -106,7 +106,8 @@ def test_partial_failure_adapter_records_partial_failure_status(tmp_path: Path) 
         def config_snapshot(self) -> ModelConfigSnapshot:
             return ModelConfigSnapshot(method_name="partial_fail_mock")
 
-        def run_case(self, case: IncidentCase) -> IncidentPrediction:
+        def run_case(self, case: IncidentInput) -> IncidentPrediction:
+            assert isinstance(case, IncidentInput)
             if case.case_id == "syn_inc_001":
                 return IncidentPrediction(
                     case_id=case.case_id,
@@ -118,7 +119,7 @@ def test_partial_failure_adapter_records_partial_failure_status(tmp_path: Path) 
             return IncidentPrediction(
                 case_id=case.case_id,
                 status="ok",
-                ranked_services=[case.root_cause_service],
+                ranked_services=[case.candidate_services[0]],
                 latency_ms=1.0,
             )
 
@@ -183,7 +184,7 @@ def test_verifier_detects_modified_and_missing_artifacts(tmp_path: Path) -> None
     cfg = ExperimentConfig(
         experiment_name="verify_tamper",
         run_kind="baseline",
-        target_name="majority_service",
+        target_name="first_error_timestamp",
         dataset_path=str(SYNTHETIC_RCA_FIXTURE),
     )
     out_dir, _ = run_rca_experiment(cfg, out_root=tmp_path, experiment_id="exp_tamper")
@@ -257,18 +258,171 @@ def test_pipeline_clustering_ablations_execute_and_verify(tmp_path: Path) -> Non
         assert verify_experiment_dir(out_dir)["ok"] is True
 
 
+def _write_split_fixture(
+    path: Path,
+    *,
+    train_services: list[str],
+    test_services: list[str],
+    dev_services: list[str] | None = None,
+) -> Path:
+    cases = []
+    for idx, svc in enumerate(train_services, start=1):
+        cases.append({
+            "case_id": f"train_{idx:03d}",
+            "split": "train",
+            "description": f"Training incident {idx}",
+            "fault_type": "synthetic",
+            "root_cause_service": svc,
+            "root_cause_event_id": None,
+            "candidate_services": ["db", "api", "cache"],
+            "log_lines": [f"2026-10-11 10:00:0{idx % 10} [ERROR] {svc}: synthetic failure"],
+        })
+    for idx, svc in enumerate(dev_services or [], start=1):
+        cases.append({
+            "case_id": f"dev_{idx:03d}",
+            "split": "dev",
+            "description": f"Dev incident {idx}",
+            "fault_type": "synthetic",
+            "root_cause_service": svc,
+            "root_cause_event_id": None,
+            "candidate_services": ["db", "api", "cache"],
+            "log_lines": [f"2026-10-11 11:00:0{idx % 10} [ERROR] {svc}: synthetic failure"],
+        })
+    for idx, svc in enumerate(test_services, start=1):
+        cases.append({
+            "case_id": f"test_{idx:03d}",
+            "split": "test",
+            "description": f"Test incident {idx}",
+            "fault_type": "synthetic",
+            "root_cause_service": svc,
+            "root_cause_event_id": None,
+            "candidate_services": ["db", "api", "cache"],
+            "log_lines": [f"2026-10-11 12:00:0{idx % 10} [ERROR] {svc}: synthetic failure"],
+        })
+    payload = {
+        "schema_version": "1.0.0",
+        "dataset_name": "synthetic-split-test",
+        "dataset_version": "1.0.0",
+        "source": "unit-test",
+        "license": "test",
+        "is_synthetic": True,
+        "cases": cases,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
 def test_cli_suite_and_list_commands(tmp_path: Path) -> None:
     assert runner_main(["--list-baselines"]) == 0
     assert runner_main(["--list-ablations"]) == 0
+    split_fixture = _write_split_fixture(
+        tmp_path / "split_fixture.json",
+        train_services=["api", "api", "db"],
+        test_services=["db", "cache"],
+    )
+    out_dir = tmp_path / "suite_out"
     rc = runner_main([
         "--suite",
         "--dataset",
-        str(SYNTHETIC_RCA_FIXTURE),
+        str(split_fixture),
+        "--split",
+        "test",
         "--out-root",
-        str(tmp_path),
+        str(out_dir),
     ])
     assert rc == 0
-    created_dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
+    created_dirs = [p for p in out_dir.iterdir() if p.is_dir()]
     assert len(created_dirs) == 3
     for d in created_dirs:
         assert verify_experiment_dir(d)["ok"] is True
+
+
+def test_majority_baseline_smoke_only_fixture_rejected(tmp_path: Path) -> None:
+    cfg = ExperimentConfig(
+        experiment_name="smoke_majority_rejected",
+        run_kind="baseline",
+        target_name="majority_service",
+        dataset_path=str(SYNTHETIC_RCA_FIXTURE),
+    )
+    out_dir, manifest = run_rca_experiment(cfg, out_root=tmp_path, experiment_id="exp_smoke_maj")
+    assert manifest["status"] == "failed"
+    assert manifest["error"]["type"] == "ValueError"
+    assert manifest["evaluation_summary"] is None or "rca_metrics" not in (manifest["evaluation_summary"] or {})
+    assert verify_experiment_dir(out_dir)["ok"] is True
+
+
+def test_majority_baseline_uses_train_split_only_and_is_invariant_to_test_labels(tmp_path: Path) -> None:
+    ds_a = _write_split_fixture(
+        tmp_path / "ds_a.json",
+        train_services=["api", "api", "api", "db"],
+        test_services=["db", "cache"],
+    )
+    ds_b = _write_split_fixture(
+        tmp_path / "ds_b.json",
+        train_services=["api", "api", "api", "db"],
+        test_services=["api", "api"],
+    )
+
+    cfg_a = ExperimentConfig(
+        experiment_name="maj_a",
+        run_kind="baseline",
+        target_name="majority_service",
+        dataset_path=str(ds_a),
+        split="test",
+    )
+    cfg_b = ExperimentConfig(
+        experiment_name="maj_b",
+        run_kind="baseline",
+        target_name="majority_service",
+        dataset_path=str(ds_b),
+        split="test",
+    )
+
+    dir_a, man_a = run_rca_experiment(cfg_a, out_root=tmp_path, experiment_id="exp_maj_a")
+    dir_b, man_b = run_rca_experiment(cfg_b, out_root=tmp_path, experiment_id="exp_maj_b")
+
+    assert man_a["status"] == "completed"
+    assert man_b["status"] == "completed"
+    assert man_a["dataset"]["train_case_ids"] == ["train_001", "train_002", "train_003", "train_004"]
+    assert man_a["dataset"]["eval_case_ids"] == ["test_001", "test_002"]
+    assert set(man_a["dataset"]["train_case_ids"]).isdisjoint(set(man_a["dataset"]["eval_case_ids"]))
+
+    preds_a = [json.loads(line) for line in (dir_a / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    preds_b = [json.loads(line) for line in (dir_b / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [p["ranked_services"] for p in preds_a] == [["api", "db", "cache"], ["api", "db", "cache"]]
+    assert [p["ranked_services"] for p in preds_b] == [p["ranked_services"] for p in preds_a]
+    assert man_a["evaluation_summary"]["rca_metrics"]["top_1_accuracy"] == pytest.approx(0.0)
+    assert man_b["evaluation_summary"]["rca_metrics"]["top_1_accuracy"] == pytest.approx(1.0)
+
+
+def test_majority_baseline_rejects_train_as_eval_split_and_duplicate_ids(tmp_path: Path) -> None:
+    ds = _write_split_fixture(
+        tmp_path / "ds.json",
+        train_services=["api", "db"],
+        test_services=["db"],
+    )
+    bad_eval_cfg = ExperimentConfig(
+        experiment_name="maj_eval_train",
+        run_kind="baseline",
+        target_name="majority_service",
+        dataset_path=str(ds),
+        split="train",
+    )
+    _, man = run_rca_experiment(bad_eval_cfg, out_root=tmp_path, experiment_id="exp_bad_eval")
+    assert man["status"] == "failed"
+    assert man["error"]["type"] == "ValueError"
+
+    raw = json.loads(ds.read_text(encoding="utf-8"))
+    raw["cases"][2]["case_id"] = raw["cases"][0]["case_id"]
+    dup_ds = tmp_path / "dup_ds.json"
+    dup_ds.write_text(json.dumps(raw), encoding="utf-8")
+    dup_cfg = ExperimentConfig(
+        experiment_name="dup_ids",
+        run_kind="baseline",
+        target_name="majority_service",
+        dataset_path=str(dup_ds),
+        split="test",
+    )
+    _, dup_man = run_rca_experiment(dup_cfg, out_root=tmp_path, experiment_id="exp_dup")
+    assert dup_man["status"] == "failed"
+    assert dup_man["error"]["type"] == "ValidationError"

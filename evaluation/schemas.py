@@ -7,6 +7,7 @@ validation and honest reporting of synthetic vs. real datasets.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,109 @@ def _require_non_blank(value: str, field_name: str) -> str:
     if value != value.strip():
         raise ValueError(f"{field_name} must not have leading or trailing whitespace")
     return value
+
+
+_FORBIDDEN_CONTEXT_KEYS = frozenset({
+    "root_cause",
+    "root_cause_service",
+    "root_cause_event_id",
+    "fault_type",
+    "description",
+    "ground_truth",
+    "label",
+    "labels",
+})
+
+
+def _validate_candidate_list(value: list[str], field_name: str) -> list[str]:
+    cleaned = [_require_non_blank(item, field_name) for item in value]
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError(f"{field_name} must not contain duplicates")
+    return cleaned
+
+
+def _validate_log_line_list(value: list[str]) -> list[str]:
+    for idx, line in enumerate(value):
+        if not isinstance(line, str) or not line.strip():
+            raise ValueError(f"log_lines[{idx}] must be a non-blank string")
+    return value
+
+
+def _find_forbidden_context_paths(value: Any, path: str = "context") -> list[str]:
+    """Recursively collect paths of forbidden ground-truth keys in dicts/containers."""
+    hits: list[str] = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_norm = str(key).strip().lower()
+            child_path = f"{path}.{key}"
+            if key_norm in _FORBIDDEN_CONTEXT_KEYS:
+                hits.append(child_path)
+            hits.extend(_find_forbidden_context_paths(item, child_path))
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for idx, item in enumerate(value):
+            hits.extend(_find_forbidden_context_paths(item, f"{path}[{idx}]"))
+    return hits
+
+
+class IncidentInput(BaseModel):
+    """Strictly label-free prediction-time input passed to TriageAdapter predictors."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: str = Field(min_length=1)
+    candidate_services: list[str] = Field(min_length=1)
+    log_lines: list[str] = Field(min_length=1)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("case_id")
+    @classmethod
+    def _validate_case_id(cls, value: str) -> str:
+        return _require_non_blank(value, "case_id")
+
+    @field_validator("candidate_services")
+    @classmethod
+    def _validate_candidates(cls, value: list[str]) -> list[str]:
+        return _validate_candidate_list(value, "candidate_services")
+
+    @field_validator("log_lines")
+    @classmethod
+    def _validate_log_lines(cls, value: list[str]) -> list[str]:
+        return _validate_log_line_list(value)
+
+    @field_validator("context")
+    @classmethod
+    def _validate_context(cls, value: dict[str, Any]) -> dict[str, Any]:
+        forbidden_paths = _find_forbidden_context_paths(value)
+        if forbidden_paths:
+            raise ValueError(
+                f"context must not contain ground-truth/label keys: {sorted(forbidden_paths)}"
+            )
+        return value
+
+
+class GroundTruth(BaseModel):
+    """Scorer-only ground-truth representation, never passed to predictors."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    case_id: str = Field(min_length=1)
+    split: SplitName
+    root_cause_service: str = Field(min_length=1)
+    root_cause_event_id: str | None = None
+    fault_type: str | None = None
+    description: str = ""
+
+    @field_validator("case_id", "root_cause_service")
+    @classmethod
+    def _validate_required_ids(cls, value: str, info: Any) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("fault_type", "root_cause_event_id")
+    @classmethod
+    def _validate_optional_non_blank(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        return _require_non_blank(value, info.field_name)
 
 
 class IncidentCase(BaseModel):
@@ -56,18 +160,12 @@ class IncidentCase(BaseModel):
     @field_validator("candidate_services")
     @classmethod
     def _validate_candidates(cls, value: list[str]) -> list[str]:
-        cleaned = [_require_non_blank(item, "candidate_services") for item in value]
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("candidate_services must not contain duplicates")
-        return cleaned
+        return _validate_candidate_list(value, "candidate_services")
 
     @field_validator("log_lines")
     @classmethod
     def _validate_log_lines(cls, value: list[str]) -> list[str]:
-        for idx, line in enumerate(value):
-            if not isinstance(line, str) or not line.strip():
-                raise ValueError(f"log_lines[{idx}] must be a non-blank string")
-        return value
+        return _validate_log_line_list(value)
 
     @model_validator(mode="after")
     def _check_root_cause_in_candidates(self) -> IncidentCase:
@@ -76,6 +174,30 @@ class IncidentCase(BaseModel):
                 f"root_cause_service '{self.root_cause_service}' must be present in candidate_services"
             )
         return self
+
+    def to_input(self) -> IncidentInput:
+        """Project this case into a strictly label-free IncidentInput."""
+        return IncidentInput(
+            case_id=self.case_id,
+            candidate_services=list(self.candidate_services),
+            log_lines=list(self.log_lines),
+        )
+
+    def to_ground_truth(self) -> GroundTruth:
+        """Extract the scorer-only GroundTruth representation."""
+        return GroundTruth(
+            case_id=self.case_id,
+            split=self.split,
+            root_cause_service=self.root_cause_service,
+            root_cause_event_id=self.root_cause_event_id,
+            fault_type=self.fault_type,
+            description=self.description,
+        )
+
+
+def split_incident_case(case: IncidentCase) -> tuple[IncidentInput, GroundTruth]:
+    """Split an IncidentCase into label-free IncidentInput and scorer-only GroundTruth."""
+    return case.to_input(), case.to_ground_truth()
 
 
 class RCADatasetFixture(BaseModel):

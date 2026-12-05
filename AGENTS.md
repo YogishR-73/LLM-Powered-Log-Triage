@@ -671,3 +671,58 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
 - **Status:** **PASS**
 - **Warning Detail:** The single warning is a scikit-learn KMeans `ConvergenceWarning` caused by four distinct clusters in test data when five clusters were requested (`tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`). It did not cause a test failure.
 - **Note:** This addendum updates Python 3.12 CI compatibility from `PARTIAL` to `PASS` without modifying any application code or tests.
+
+### 2026-12-05 19:12 IST — Audit Remediation Phase 1: Fix Ground-Truth Leakage — COMPLETE
+
+1. **Phase Status:** **COMPLETE** (all Phase 1 leakage-remediation exit criteria satisfied in `LLM-Powered-Log-Triage-clean` on branch `feature/member4-evaluation-system-pr`).
+2. **Audit Finding Addressed:**
+   - Ground-truth leakage in the RCA predictor contract (`TriageAdapter.run_case` receiving full `IncidentCase` with `root_cause_service`, `root_cause_event_id`, `fault_type`, `description`, `split`) and `MajorityServiceBaseline` fitting on the evaluation fixture (`train_cases=list(fixture.cases)` in `experiments/rca_experiment_runner.py`).
+3. **Root Cause:**
+   - `IncidentCase` combined prediction-time inputs and post-hoc ground-truth labels in one model, and `TriageAdapter.run_case` accepted `IncidentCase` directly.
+   - `experiments/rca_experiment_runner.py` loaded only the target split and passed `list(fixture.cases)` as `train_cases` to `MajorityServiceBaseline`, causing `majority_service` to fit on evaluation/smoke labels (and `MajorityServiceBaseline.__init__` allowed empty or non-`train` sequences).
+4. **Files Changed:**
+   - Modified: `evaluation/schemas.py`, `evaluation/pipeline_adapter.py`, `evaluation/baselines.py`, `evaluation/dataset_loader.py`, `evaluation/metrics.py`, `experiments/rca_experiment_runner.py`, `tests/test_phase1_schema_and_loader.py`, `tests/test_phase2_baselines_and_metrics.py`, `tests/test_phase3_experiment_runner_and_ablations.py`, `AGENTS.md`.
+   - Created: None.
+5. **Design Decisions & Label Separation:**
+   - Introduced `IncidentInput` (containing only `case_id`, `candidate_services`, `log_lines`, and recursively validated `context`) and scorer-only `GroundTruth` in `evaluation/schemas.py`, plus `IncidentCase.to_input()`, `IncidentCase.to_ground_truth()`, and `split_incident_case()`.
+   - Implemented recursive `_find_forbidden_context_paths()` in `evaluation/schemas.py` to reject forbidden ground-truth keys (`root_cause_service`, `root_cause_event_id`, `fault_type`, `description`, `ground_truth`, `label`, `labels`) at top-level, in nested dicts at any depth, inside lists/tuples/sets, and with mixed casing.
+   - Updated `TriageAdapter.run_case`, `MockTriageAdapter`, `MajorityServiceBaseline`, `FirstErrorTimestampBaseline`, and `KeywordSeverityHeuristicBaseline` to accept `IncidentInput` only and enforce it at runtime via `ensure_incident_input()`.
+   - Updated `MajorityServiceBaseline.__init__` to require non-empty `split="train"` cases with unique `case_id`s, added `validate_dataset_splits()` in `evaluation/dataset_loader.py`, and updated `run_rca_experiment()` to load the full fixture once, fit `majority_service` exclusively on `train` cases, evaluate on disjoint `dev`/`test` cases, reject smoke-only or train-eval runs, and record `train_case_ids`, `eval_case_ids`, `train_split`, and `eval_split` in `manifest["dataset"]`.
+6. **Tests Added & Updated:**
+   - `tests/test_phase1_schema_and_loader.py`: `test_predictor_receives_strictly_label_free_incident_input`, `test_incident_input_context_recursive_validation` (top-level, nested dict, list/tuple-embedded dict, mixed-case, and valid nested context), `test_validate_dataset_splits_rejects_invalid_splits_and_smoke_for_trainable`; updated `FailingAdapter` to `IncidentInput`.
+   - `tests/test_phase2_baselines_and_metrics.py`: updated `MajorityServiceBaseline` test to fit on `split="train"` `GroundTruth`s and predict on `IncidentInput`, plus assertions rejecting empty/non-train training data and `IncidentCase` inputs to baselines.
+   - `tests/test_phase3_experiment_runner_and_ablations.py`: added `test_majority_baseline_smoke_only_fixture_rejected`, `test_majority_baseline_uses_train_split_only_and_is_invariant_to_test_labels`, `test_majority_baseline_rejects_train_as_eval_split_and_duplicate_ids`; updated `PartialFailAdapter` to `IncidentInput`, tamper test to `first_error_timestamp`, and `--suite` test to use a train+test fixture.
+7. **Exact Validation Commands & Actual Results (`.venv312`, Python 3.12.10):**
+   - `.\.venv312\Scripts\python.exe -m compileall -q src tests examples evaluation experiments app` -> exit `0`.
+   - `.\.venv312\Scripts\python.exe -m pytest tests/test_phase1_schema_and_loader.py tests/test_phase2_baselines_and_metrics.py tests/test_phase3_experiment_runner_and_ablations.py -v` -> exit `0`, `32 passed in 6.72s`.
+   - `.\.venv312\Scripts\python.exe -m pytest -q` -> exit `0`, `497 passed, 1 skipped, 1 warning in 23.22s` (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check` -> exit `0`.
+8. **Remaining Issues & Blockers:**
+   - Member 3 modules (`src/llm/`, `src/pipeline/incident_runner.py`, `src/rca/`, `src/verification/`) are now present in `LLM-Powered-Log-Triage-clean`, but `B1_direct_llm`, `B2_semantic_only_llm`, and `B3_evidence_grounded_llm` remain unintegrated in `evaluation/baselines.py` / `experiments/rca_experiment_runner.py` until Phase 2.
+9. **Exact Next Recommended Task:**
+   - **Phase 2 — B1/B2/B3 integration** (awaiting user approval).
+
+
+### 2026-12-05 19:15 IST — Phase 1: Ground-Truth Leakage Remediation — COMPLETE
+
+1. **Workspace & Branch:** `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean` on branch `feature/member4-evaluation-system-pr`.
+2. **Phase 1 Status:** **COMPLETE** (all Step 1–6 requirements verified; Phase 2 not started).
+3. **Summary of Changes:**
+   - **Label-free interface (`evaluation/schemas.py`, `evaluation/pipeline_adapter.py`, `evaluation/baselines.py`):**
+     - Added `IncidentInput` (label-free prediction-time schema with `case_id`, `candidate_services`, `log_lines`, `context`) and `GroundTruth` (scorer-only schema).
+     - Added `IncidentCase.to_input()`, `IncidentCase.to_ground_truth()`, and `split_incident_case()`.
+     - Added `ensure_incident_input()` runtime guard in `evaluation/pipeline_adapter.py` and enforced `IncidentInput`-only `run_case()` across `TriageAdapter`, `MockTriageAdapter`, `MajorityServiceBaseline`, `FirstErrorTimestampBaseline`, and `KeywordSeverityHeuristicBaseline`.
+     - Updated `evaluate_fixture_with_adapter()` to pass only `case.to_input()` to `adapter.run_case()` and keep `GroundTruth` strictly on the scoring side.
+   - **Recursive context validation (`evaluation/schemas.py`):**
+     - Added `_find_forbidden_context_paths()` to recursively inspect top-level keys, nested mappings at any depth, and dictionaries inside `list`/`tuple`/`set`/`frozenset` containers with case-insensitive/whitespace-normalized matching against `_FORBIDDEN_CONTEXT_KEYS` (`root_cause`, `root_cause_service`, `root_cause_event_id`, `fault_type`, `description`, `ground_truth`, `label`, `labels`).
+   - **Train/test leakage prevention (`evaluation/dataset_loader.py`, `evaluation/baselines.py`, `experiments/rca_experiment_runner.py`):**
+     - Added `validate_dataset_splits()` to enforce unique `case_id`s, valid split names (`train`, `dev`, `test`, `smoke`), pairwise split disjointness, and rejection of smoke-only or non-disjoint evaluation configurations when `require_train=True`.
+     - Updated `MajorityServiceBaseline` to require non-empty `split == "train"` cases with unique `case_id`s and expose `train_case_ids` and `class_counts`.
+     - Updated `run_rca_experiment()` to fit trainable baselines strictly on `train` cases, evaluate on disjoint `dev`/`test` cases, and record `train_split`, `eval_split`, `train_case_ids`, and `eval_case_ids` in `manifest.json`.
+   - **Metrics alignment (`evaluation/metrics.py`):**
+     - Updated `rca_evaluation_metrics()` docstring to reflect alignment against `GroundTruth` (or `IncidentCase`).
+   - **Regression tests (`tests/test_phase1_schema_and_loader.py`, `tests/test_phase2_baselines_and_metrics.py`, `tests/test_phase3_experiment_runner_and_ablations.py`):**
+     - Updated existing adapter/baseline tests for `IncidentInput` and train-split enforcement, and added tests for label-free input isolation, recursive context validation, split disjointness, invariance to test labels, and rejection of invalid/smoke-only trainable configurations.
+4. **Remaining Issues / Notes:**
+   - Local `data/synthetic_rca_fixture.json` only contains `smoke` cases; trainable baselines (`majority_service`) are intentionally rejected on it and require a multi-split dataset with `train` and `dev`/`test` splits.
+   - Phase 2 has not been started.

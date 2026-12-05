@@ -491,7 +491,7 @@ def rca_evaluation_metrics(
     ks: Sequence[int] = (1, 3),
     known_event_ids_by_case: Mapping[str, Iterable[str]] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate IncidentPrediction objects aligned to IncidentCase ground truth.
+    """Evaluate IncidentPrediction objects aligned to GroundTruth (or IncidentCase).
 
     Failed, invalid_output, timeout, error, and missing predictions are NEVER
     dropped from the denominator: they contribute 0.0 to Top-k/MRR and are
