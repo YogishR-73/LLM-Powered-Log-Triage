@@ -1,14 +1,16 @@
 """Deterministic non-LLM RCA baselines and pending LLM baseline specifications.
 
-Operational baselines in this module implement ``evaluation.pipeline_adapter.TriageAdapter``
-so they can be evaluated fairly against the same label-free ``IncidentInput`` inputs
-and ``EvaluationResult`` schema.
+Operational baselines in this module (B1 ``MajorityServiceBaseline``, B2
+``FirstErrorTimestampBaseline``, B3 ``KeywordSeverityHeuristicBaseline``)
+implement ``evaluation.pipeline_adapter.TriageAdapter`` so they can be
+evaluated fairly against the same label-free ``IncidentInput`` inputs and
+``EvaluationResult`` schema using ``src.log_intelligence`` event ingestion.
 
-The research-protocol LLM baselines (B1 Direct LLM, B2 Semantic-Only LLM,
-B3 Evidence-Grounded LLM) remain BLOCKED until Member 3 completes ``src/llm/``,
-``src/evidence/verifier.py``, ``src/ranking/rca_ranker.py``, and
-``src/pipeline/incident_pipeline.py``. They are documented here as explicit
-pending specifications and must not be faked.
+Member 3's integrated pipeline is implemented in ``src.pipeline.incident_runner``
+(``run_incident_pipeline``) and ``src.evaluation.blind_predictions``. The
+experimental LLM baselines (``B1_direct_llm``, ``B2_semantic_only_llm``,
+``B3_evidence_grounded_llm``) remain explicitly gated in ``PENDING_RCA_BASELINES``
+until wired into the experiment runner.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from evaluation.pipeline_adapter import ensure_incident_input
@@ -26,7 +29,7 @@ from evaluation.schemas import (
     IncidentPrediction,
     ModelConfigSnapshot,
 )
-from src.log_intelligence import IngestConfig, ingest_lines
+from src.log_intelligence import IngestConfig, ingest_lines, normalize_severity
 
 _SEVERITY_WEIGHTS: dict[str, float] = {
     "FATAL": 4.0,
@@ -124,6 +127,35 @@ class MajorityServiceBaseline:
         )
 
 
+def _parse_iso_timestamp(ts: str | None) -> float | None:
+    """Parse a LogEvent UTC ISO-8601 timestamp into a sortable POSIX float."""
+    if not ts or not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _canonical_severity(raw: str | None) -> str | None:
+    """Normalize severity using Member 1/3's canonical severity mapping."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    normalized = normalize_severity(raw)
+    if normalized is not None:
+        return normalized
+    cleaned = raw.strip().upper()
+    return cleaned or None
+
+
 class FirstErrorTimestampBaseline:
     """Deterministic baseline ranking services by earliest ERROR/WARN event timestamp."""
 
@@ -144,31 +176,35 @@ class FirstErrorTimestampBaseline:
         ingest = ingest_lines(case.log_lines, source_name=case.case_id, config=IngestConfig())
         candidate_set = set(case.candidate_services)
 
-        earliest_error: dict[str, tuple[str, int, str]] = {}
-        earliest_warn: dict[str, tuple[str, int, str]] = {}
+        earliest_error: dict[str, tuple[tuple[int, float, int], str]] = {}
+        earliest_warn: dict[str, tuple[tuple[int, float, int], str]] = {}
         for idx, event in enumerate(ingest.events):
             svc = event.service
             if svc not in candidate_set:
                 continue
-            ts = event.timestamp_iso or f"~{idx:08d}"
-            sev = (event.severity or "").upper()
-            if sev in {"ERROR", "CRITICAL", "FATAL"} and svc not in earliest_error:
-                earliest_error[svc] = (ts, idx, event.event_id)
-            elif sev in {"WARN", "WARNING"} and svc not in earliest_warn:
-                earliest_warn[svc] = (ts, idx, event.event_id)
+            parsed_ts = _parse_iso_timestamp(event.timestamp_iso)
+            event_key: tuple[int, float, int] = (
+                (0, parsed_ts, idx) if parsed_ts is not None else (1, 0.0, idx)
+            )
+            sev = _canonical_severity(event.severity)
+            if sev in {"ERROR", "FATAL", "CRITICAL"}:
+                if svc not in earliest_error or event_key < earliest_error[svc][0]:
+                    earliest_error[svc] = (event_key, event.event_id)
+            elif sev in {"WARN", "WARNING"}:
+                if svc not in earliest_warn or event_key < earliest_warn[svc][0]:
+                    earliest_warn[svc] = (event_key, event.event_id)
 
-        def _sort_key(svc: str) -> tuple[int, str, int, int]:
+        def _sort_key(svc: str) -> tuple[int, tuple[int, float, int], int]:
+            cand_idx = case.candidate_services.index(svc)
             if svc in earliest_error:
-                ts, idx, _ = earliest_error[svc]
-                return (0, ts, idx, case.candidate_services.index(svc))
+                return (0, earliest_error[svc][0], cand_idx)
             if svc in earliest_warn:
-                ts, idx, _ = earliest_warn[svc]
-                return (1, ts, idx, case.candidate_services.index(svc))
-            return (2, "", 0, case.candidate_services.index(svc))
+                return (1, earliest_warn[svc][0], cand_idx)
+            return (2, (2, 0.0, 0), cand_idx)
 
         ranked = sorted(case.candidate_services, key=_sort_key)
         cited = [
-            earliest_error[svc][2]
+            earliest_error[svc][1]
             for svc in ranked
             if svc in earliest_error
         ][:2]
@@ -181,8 +217,11 @@ class FirstErrorTimestampBaseline:
             explanation="Ranked by earliest parsed ERROR/WARN timestamp per candidate service.",
             latency_ms=round(elapsed_ms, 4),
             raw_output={
+                "parser": ingest.parser,
                 "n_parsed_events": len(ingest.events),
                 "n_parse_failures": len(ingest.failures),
+                "matched_error_services": [svc for svc in ranked if svc in earliest_error],
+                "matched_warn_services": [svc for svc in ranked if svc in earliest_warn],
             },
         )
 
@@ -228,10 +267,12 @@ class KeywordSeverityHeuristicBaseline:
             svc = event.service
             if svc not in scores:
                 continue
-            sev = (event.severity or "").upper()
-            sev_score = _SEVERITY_WEIGHTS.get(sev, 0.0) if self._use_severity else 0.0
-            msg_lower = event.message.lower()
-            kw_hits = sum(1 for kw in _FAULT_KEYWORDS if kw in msg_lower) if self._use_keywords else 0
+            sev = _canonical_severity(event.severity)
+            sev_score = _SEVERITY_WEIGHTS.get(sev, 0.0) if (self._use_severity and sev) else 0.0
+            searchable = " ".join(
+                part for part in (event.message, event.template or "", event.raw) if part
+            ).lower()
+            kw_hits = sum(1 for kw in _FAULT_KEYWORDS if kw in searchable) if self._use_keywords else 0
             event_score = sev_score + (1.5 * kw_hits)
             if event_score > 0:
                 scores[svc] += event_score
@@ -258,7 +299,12 @@ class KeywordSeverityHeuristicBaseline:
                 f"(use_severity={self._use_severity}, use_keywords={self._use_keywords})."
             ),
             latency_ms=round(elapsed_ms, 4),
-            raw_output={"scores": scores},
+            raw_output={
+                "parser": ingest.parser,
+                "n_parsed_events": len(ingest.events),
+                "n_parse_failures": len(ingest.failures),
+                "scores": scores,
+            },
         )
 
 

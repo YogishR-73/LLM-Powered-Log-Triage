@@ -22,7 +22,14 @@ from evaluation.metrics import (
     rca_evaluation_metrics,
 )
 from evaluation.pipeline_adapter import evaluate_fixture_with_adapter
-from evaluation.schemas import IncidentCase, IncidentPrediction, SplitName, TokenUsageRecord
+from evaluation.schemas import (
+    IncidentCase,
+    IncidentInput,
+    IncidentPrediction,
+    RCADatasetFixture,
+    SplitName,
+    TokenUsageRecord,
+)
 from src.evidence import (
     CandidateEvidence,
     EventSnapshot,
@@ -376,3 +383,102 @@ def test_pending_llm_baselines_are_explicitly_blocked() -> None:
         assert PENDING_RCA_BASELINES[baseline_id].status == "blocked"
         with pytest.raises(NotImplementedError, match="blocked pending teammate modules"):
             build_pending_rca_baseline(baseline_id)
+
+
+def test_b2_first_error_timestamp_handles_out_of_order_mixed_iso_and_malformed_logs() -> None:
+    b2 = FirstErrorTimestampBaseline()
+
+    # Out-of-order timestamps + fractional seconds + Z vs +00:00 + severity aliases
+    out_of_order = IncidentInput(
+        case_id="b2_order",
+        candidate_services=["api", "db", "cache"],
+        log_lines=[
+            "2026-10-11T10:05:00Z [ERR] api: late error",
+            "2026-10-11T10:00:00.500Z [SEVERE] db: slightly later than db2",
+            "2026-10-11T10:00:00+00:00 [CRITICAL] cache: earliest overall",
+            "2026-10-11T10:00:01Z [ERROR] db: earlier than api",
+        ],
+    )
+    pred = b2.run_case(out_of_order)
+    assert pred.status == "ok"
+    assert pred.ranked_services == ["cache", "db", "api"]
+    assert len(pred.cited_event_ids) == 2
+
+    # Completely malformed/unparseable logs -> deterministic candidate_services fallback
+    malformed = IncidentInput(
+        case_id="b2_malformed",
+        candidate_services=["cache", "api", "db"],
+        log_lines=["not a structured log line at all", "another unparseable line"],
+    )
+    pred_mal = b2.run_case(malformed)
+    assert pred_mal.status == "ok"
+    assert pred_mal.ranked_services == ["cache", "api", "db"]
+    assert pred_mal.cited_event_ids == []
+    assert pred_mal.raw_output["n_parsed_events"] == 0
+    assert pred_mal.raw_output["n_parse_failures"] == 2
+
+
+def test_b3_keyword_severity_handles_aliases_unknown_severity_and_raw_fallback() -> None:
+    b3 = KeywordSeverityHeuristicBaseline()
+
+    # Severity alias + unknown severity + JSON line + missing service
+    case_input = IncidentInput(
+        case_id="b3_mixed",
+        candidate_services=["api", "db", "cache"],
+        log_lines=[
+            '{"timestamp": "2026-10-11T10:00:00Z", "level": "UNKNOWN_LVL", "service": "api", "message": "heartbeat"}',
+            '{"timestamp": "2026-10-11T10:00:01Z", "level": "SEVERE", "service": "db", "message": "connection timeout"}',
+            '{"timestamp": "2026-10-11T10:00:02Z", "level": "INFO", "message": "missing service field"}',
+        ],
+    )
+    pred = b3.run_case(case_input)
+    assert pred.status == "ok"
+    assert pred.ranked_services[0] == "db"
+    assert pred.raw_output["scores"]["db"] > pred.raw_output["scores"]["api"]
+    assert pred.raw_output["scores"]["api"] == 0.0
+
+    # Unparseable logs -> deterministic fallback
+    malformed = IncidentInput(
+        case_id="b3_malformed",
+        candidate_services=["cache", "api", "db"],
+        log_lines=["unparseable garbage line"],
+    )
+    pred_mal = b3.run_case(malformed)
+    assert pred_mal.status == "ok"
+    assert pred_mal.ranked_services == ["cache", "api", "db"]
+    assert pred_mal.cited_event_ids == []
+
+
+def test_b1_b2_b3_consistent_prediction_contract_and_adapter_scoring() -> None:
+    train_cases = [
+        _make_case("tr1", "db", ["api", "db", "cache"], split="train"),
+        _make_case("tr2", "db", ["api", "db", "cache"], split="train"),
+    ]
+    eval_cases = [
+        _make_case("ev1", "db", ["api", "db", "cache"], split="test"),
+        _make_case("ev2", "api", ["api", "db", "cache"], split="test"),
+    ]
+
+    fixture = RCADatasetFixture(
+        dataset_name="b123-contract",
+        dataset_version="1.0",
+        source="unit-test",
+        license="test",
+        is_synthetic=True,
+        cases=eval_cases,
+    )
+    adapters = [
+        MajorityServiceBaseline(train_cases=[c.to_ground_truth() for c in train_cases]),
+        FirstErrorTimestampBaseline(),
+        KeywordSeverityHeuristicBaseline(),
+    ]
+    for adapter in adapters:
+        res = evaluate_fixture_with_adapter(fixture, adapter, run_id=f"run-{adapter.config_snapshot().method_name}")
+        assert res.summary.n_incidents == 2
+        assert res.summary.n_succeeded == 2
+        assert res.summary.n_failed == 0
+        for pred in res.predictions:
+            assert isinstance(pred, IncidentPrediction)
+            assert pred.status == "ok"
+            assert len(pred.ranked_services) == 3
+            assert pred.latency_ms >= 0.0

@@ -1,13 +1,9 @@
-"""Thin evaluation adapters decoupling evaluation from unfinished pipeline modules.
+"""Thin evaluation adapters decoupling evaluation from pipeline internals.
 
 Currently implemented in core repo:
 - ``src.log_intelligence``: raw-line ingestion, parsing, template extraction, clustering.
-
-Not yet implemented in core repo (blocked on teammates):
-- ``src.llm`` (LLM hypothesis generation)
-- ``src.evidence.verifier`` (evidence verification)
-- ``src.ranking.rca_ranker`` (RCA ranking)
-- ``src.pipeline.incident_pipeline`` (end-to-end incident triage entry point)
+- ``src.pipeline.incident_runner``: end-to-end incident triage (``run_incident_pipeline``).
+- ``src.evaluation.blind_predictions``: ground-truth-blind prediction runner.
 
 ``MockTriageAdapter`` provides a deterministic offline adapter for Phase 1
 contract verification. Do NOT report mock adapter outputs as real system results.

@@ -726,3 +726,48 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
 4. **Remaining Issues / Notes:**
    - Local `data/synthetic_rca_fixture.json` only contains `smoke` cases; trainable baselines (`majority_service`) are intentionally rejected on it and require a multi-split dataset with `train` and `dev`/`test` splits.
    - Phase 2 has not been started.
+
+
+### 2026-12-05 19:50 IST — Phase 2: Integrate B1/B2/B3 with Member 3's Current Pipeline — COMPLETE
+
+1. **Workspace, Branch & Base Commit:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commit: `ed3a8dc` (`fix: prevent ground-truth leakage in evaluation`)
+2. **Phase 2 Status:** **COMPLETE** (Phase 3 not started).
+3. **Architecture & Member 3 Pipeline Interfaces Discovered:**
+   - **Log ingestion & canonical event schema (`src/log_intelligence.py`):**
+     - `ingest_lines(lines, source_name, config=IngestConfig())` returns `IngestResult(events, failures, parser, ...)`.
+     - `LogEvent` fields: `event_id`, `timestamp_iso` (UTC ISO-8601 `str | None`), `severity` (normalized onto `("DEBUG", "INFO", "WARN", "ERROR", "FATAL")` or `None` via `normalize_severity`), `service` (`str | None`), `message` (`str`), `template` (`str | None`), `raw` (`str`).
+     - `normalize_severity(raw)` maps aliases (`ERR`, `SEVERE` -> `ERROR`; `CRITICAL`, `CRIT`, `ALERT`, `EMERG`, `EMERGENCY` -> `FATAL`; `WARNING` -> `WARN`, etc.).
+   - **Member 3 integrated RCA pipeline (`src/pipeline/incident_runner.py`, `src/evaluation/blind_predictions.py`):**
+     - Entry point: `run_incident_pipeline(input_path, plan, out_dir, ...)` accepting `IncidentPlan` and writing `ingestion/events.jsonl`, `incident_timeline.json`, and `rca_ranking.json`.
+     - Blind prediction runner: `run_blind_predictions(spec_path, output_dir, ...)` consumes `PredictionSpec` / `PredictionCase` (label-free) and extracts `ranked_event_ids` and `ranked_service_names`.
+   - **Member 4 evaluation harness (`evaluation/pipeline_adapter.py`, `evaluation/baselines.py`, `experiments/rca_experiment_runner.py`):**
+     - `TriageAdapter.run_case(case: IncidentInput) -> IncidentPrediction` evaluated by `evaluate_fixture_with_adapter()` and scored by `rca_evaluation_metrics()`.
+4. **Changes Made to B1 / B2 / B3 & Adapter:**
+   - **B1 (`MajorityServiceBaseline` in `evaluation/baselines.py`):** Verified training-only fitting (`split == "train"`, unique `case_id`s), `IncidentInput`-only `run_case()` via `ensure_incident_input()`, deterministic tie-breaking, and `IncidentPrediction` output compatibility.
+   - **B2 (`FirstErrorTimestampBaseline` in `evaluation/baselines.py`):**
+     - Added `_parse_iso_timestamp()` to parse `LogEvent.timestamp_iso` (`Z` / `+00:00` / fractional seconds) into sortable UTC POSIX timestamps instead of brittle string comparison.
+     - Fixed out-of-order and missing-timestamp handling so the true earliest `ERROR`/`FATAL` (or `WARN`) per service is retained across all `ingest.events`, with missing timestamps sorting after valid timestamps and unparseable/empty logs falling back deterministically to `candidate_services` order.
+     - Reused `src.log_intelligence.normalize_severity()` via `_canonical_severity()` and recorded `parser`, `n_parsed_events`, `n_parse_failures`, `matched_error_services`, and `matched_warn_services` in `raw_output`.
+   - **B3 (`KeywordSeverityHeuristicBaseline` in `evaluation/baselines.py`):**
+     - Reused `normalize_severity()` via `_canonical_severity()` for severity scoring (safely ignoring unknown severities and missing `service` fields).
+     - Updated keyword matching to search normalized (`event.message`, `event.template`) and raw (`event.raw`) representations without double-counting any keyword on the same event.
+     - Recorded `parser`, `n_parsed_events`, `n_parse_failures`, and `scores` in `raw_output`.
+   - **Docstrings (`evaluation/baselines.py`, `evaluation/pipeline_adapter.py`):** Updated stale comments referencing unimplemented Member 3 modules to reflect `src.pipeline.incident_runner` and `src.evaluation.blind_predictions`.
+5. **Files Changed:**
+   - Modified: `evaluation/baselines.py`, `evaluation/pipeline_adapter.py`, `tests/test_phase2_baselines_and_metrics.py`, `AGENTS.md`.
+6. **Tests Added (`tests/test_phase2_baselines_and_metrics.py`):**
+   - `test_b2_first_error_timestamp_handles_out_of_order_mixed_iso_and_malformed_logs`
+   - `test_b3_keyword_severity_handles_aliases_unknown_severity_and_raw_fallback`
+   - `test_b1_b2_b3_consistent_prediction_contract_and_adapter_scoring`
+7. **Exact Commands & Test Results (`.venv312`, Python 3.12.10):**
+   - `.\.venv312\Scripts\python.exe -m pytest tests/test_phase1_schema_and_loader.py tests/test_phase2_baselines_and_metrics.py tests/test_phase3_experiment_runner_and_ablations.py -v` -> exit `0`, `35 passed in 9.36s`.
+   - `.\.venv312\Scripts\python.exe -m pytest -q` -> exit `0`, `500 passed, 1 skipped, 1 warning in 22.10s` (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check` -> exit `0`.
+8. **Known Limitations & Unresolved Issues:**
+   - Experimental LLM baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`) in `PENDING_RCA_BASELINES` remain intentionally gated until wired to `src.pipeline.incident_runner` in a dedicated integration phase.
+   - `data/synthetic_rca_fixture.json` only has `smoke` cases; `MajorityServiceBaseline` requires a multi-split dataset with `train` and `dev`/`test` splits.
+9. **Phase 3 Handoff:**
+   - Proceed to **Phase 3** (error handling / robustness / next audit item as directed) without weakening Phase 1 label-leakage protections or Phase 2 baseline contracts.
