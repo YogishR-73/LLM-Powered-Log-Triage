@@ -487,36 +487,37 @@ This project follows an experimental research methodology:
 
 ## Current Status
 
-> **Status: Partial Research Release — Core Ingestion, Graphs, Evidence Builder, and Evaluation/Dashboard components are available; end-to-end LLM RCA integration and benchmark execution remain in progress.**
+> **Status: Partial Research Release — Core Ingestion, Graphs, Evidence Builder, Member 3 LLM/Verification/Ranking modules, and Member 4 Evaluation Phases 1–5 (with Dashboard) are implemented; unified end-to-end LLM RCA integration and real labelled benchmark execution remain pending.**
 
 ### Currently Implemented
 
 - Log ingestion, multi-format parsing, template extraction, TF-IDF/SVD embeddings, and semantic clustering (`src/log_intelligence.py`, `src/preprocessing/`).
 - Temporal event graph, service dependency graph, and propagation features (`src/graphs/`).
 - Canonical `EventStore`, `EvidenceBuilder`, graph adapter, and validated evidence schemas (`src/evidence/`).
-- Evaluation and system components (`evaluation/`, `experiments/`, `app/dashboard.py`):
-  - Versioned RCA schemas, dataset loader, and offline `TriageAdapter` (`evaluation/schemas.py`, `evaluation/dataset_loader.py`, `evaluation/pipeline_adapter.py`).
-  - Clustering, RCA, classification, evidence-integrity, and efficiency metrics (`evaluation/metrics.py`).
-  - Deterministic RCA baselines and blocked LLM baseline specifications (`evaluation/baselines.py`).
-  - Reproducible experiment and ablation runner with SHA-256 verification (`experiments/run_experiments.py`, `experiments/rca_experiment_runner.py`, `experiments/verify_run_artifacts.py`).
-  - Robustness and performance evaluation suite (`evaluation/robustness.py`, `evaluation/performance.py`).
-  - Artifact-driven Streamlit and Plotly evaluation dashboard (`streamlit run app/dashboard.py`).
-- Blind service-prediction and frozen-prediction scoring modules, with automated tests for the injected/fake pipeline-runner path (`src/evaluation/`).
+- Member 3 LLM client/hypothesis schemas (`src/llm/`), event/dependency retrieval (`src/retrieval/`), evidence verification (`src/verification/evidence_verifier.py`), RCA ranking (`src/rca/ranking.py`), incident runner (`src/pipeline/incident_runner.py`), and blind service-prediction/scoring modules (`src/evaluation/blind_predictions.py`, `src/evaluation/service_scoring.py`).
+- Python 3.12 CI configuration (`.github/workflows/pr-checks.yml` running `pytest -q` with `requirements.txt`).
 - RCAEval event-ID and service-mapping parity verification utility (`scripts/verify_rcaeval_event_ids.py`).
+
+#### Member 4 Evaluation & System (Phases 1–5 Complete)
+
+- **Evaluation schemas & dataset loading:** Versioned RCA schemas, fixture auditing, and split validation (`evaluation/schemas.py`, `evaluation/dataset_loader.py`).
+- **Label-free prediction adapter:** `IncidentInput` / `GroundTruth` separation with recursive forbidden-context guards (`evaluation/pipeline_adapter.py`).
+- **Deterministic baselines vs. pending LLM baselines:** Operational deterministic baselines B1 (`MajorityServiceBaseline`), B2 (`FirstErrorTimestampBaseline`), and B3 (`KeywordSeverityHeuristicBaseline`) are integrated and runnable; integrated LLM baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`) remain explicitly gated in `PENDING_RCA_BASELINES` (`evaluation/baselines.py`).
+- **Metrics & per-case failure accounting:** Clustering, RCA, classification, evidence-integrity, efficiency, and per-case failure-rate metrics (`n_incidents`, `n_succeeded`, `n_failed`, `n_scored`, `n_scoring_failed`, `prediction_success_rate`, `prediction_failure_rate`) (`evaluation/metrics.py`).
+- **Experiment runner & reproducibility:** Config-driven baseline/ablation runner with `manifest.json`, `checksums.json`, `reproduce_experiment`, and SHA-256 verification (`experiments/run_experiments.py`, `experiments/rca_experiment_runner.py`, `experiments/verify_run_artifacts.py`), plus robustness and performance suites (`evaluation/robustness.py`, `evaluation/performance.py`).
+- **Offline RCAEval loader:** Safe multi-case importer with privacy redaction (`src/datasets/privacy.py`), deterministic grouped splits, related-case leakage checks, and complete bundle SHA-256 checksum propagation (`evaluation/rcaeval_loader.py`).
+- **Evaluation dashboard:** Artifact-driven Streamlit and Plotly dashboard displaying failure metrics and per-case outcomes (`app/dashboard.py`, `evaluation/dashboard_data.py`).
 
 ### Remaining / Pending Integration
 
-- [ ] Complete and validate the label-free prediction specification for the target benchmark run.
-- [ ] Complete a successful end-to-end blind prediction run and freeze its artifacts before scoring.
+- [ ] Unified end-to-end LLM RCA pipeline integration into the evaluation runner (LLM baselines remain gated in `PENDING_RCA_BASELINES`; `incident_runner.py` and `blind_predictions.py` do not yet establish a complete unified LLM RCA pipeline).
+- [ ] Timeline generation (`src/timeline/`) and main application entry point (`app/app.py`).
+- [ ] Real public benchmark acquisition (LogHub Linux / RCAEval RE2), upstream license verification, and real labelled benchmark execution (synthetic test fixtures are not real benchmark results).
+- [ ] Complete end-to-end blind prediction run and post-freeze scoring on verified real benchmark data.
+- [ ] Freeze end-to-end blind prediction artifacts before scoring.
 - [ ] Complete independent benchmark-label preparation and post-freeze scoring.
-- [ ] LLM integration, prompts, and structured output (`src/llm/`).
-- [ ] Evidence verification (`src/evidence/verifier.py`).
-- [ ] Quantitative RCA ranking (`src/ranking/rca_ranker.py`).
-- [ ] Timeline generation (`src/timeline/timeline_generator.py`).
-- [ ] Unified end-to-end incident pipeline (`src/pipeline/incident_pipeline.py`) and main app (`app/app.py`).
-- [ ] Public benchmark acquisition and execution (LogHub Linux / RCAEval RE2), subject to dataset access and licensing.
 
-> The repository does not claim LLM RCA performance until the pending integrations and real labelled benchmark runs have been completed and evaluated.
+> The repository does not claim LLM RCA performance or real-benchmark RCA accuracy until the pending integrations, license verifications, and real labelled benchmark runs have been completed and evaluated.
 
 ## Research Positioning
 
