@@ -31,7 +31,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any, Literal
+from tempfile import TemporaryDirectory
+from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,9 +43,19 @@ from evaluation.baselines import (
     MajorityServiceBaseline,
     build_pending_rca_baseline,
 )
-from evaluation.dataset_loader import audit_rca_labels, load_rca_fixture, validate_dataset_splits
+from evaluation.dataset_loader import (
+    LabelAuditReport,
+    audit_rca_labels,
+    load_rca_fixture,
+    validate_dataset_splits,
+)
 from evaluation.metrics import efficiency_summary, rca_evaluation_metrics
 from evaluation.pipeline_adapter import TriageAdapter, evaluate_fixture_with_adapter
+from evaluation.rcaeval_loader import (
+    SplitValidationResult,
+    build_rcaeval_experiment_extra_params,
+    load_rcaeval_benchmark_dir,
+)
 from evaluation.schemas import (
     GroundTruth,
     IncidentCase,
@@ -411,8 +422,10 @@ def run_rca_experiment(
                 "eval_split": resolved_eval_split,
                 "train_case_ids": train_case_ids,
                 "eval_case_ids": eval_case_ids,
+                "split_methodology": config.extra_params.get("split_methodology"),
                 "root_cause_service_counts": eval_audit.root_cause_service_counts,
                 "dataset_sha256": full_audit.dataset_sha256,
+                "dataset_bundle_sha256": config.extra_params.get("dataset_bundle_sha256"),
             }
         )
         log_lines.append(
@@ -512,6 +525,108 @@ def run_rca_experiment(
     }
     manifest = _finalize_artifacts(out_dir, manifest_payload, log_lines)
     return out_dir, manifest
+
+
+def build_rcaeval_experiment_config(
+    *,
+    experiment_name: str,
+    target_name: str,
+    dataset_path: str | Path,
+    audit: LabelAuditReport,
+    split_validation: SplitValidationResult,
+    run_kind: Literal["baseline", "ablation"] = "baseline",
+    split: SplitName | None = "test",
+    seed: int = 42,
+    ks: Sequence[int] = (1, 3),
+    extra_params: Mapping[str, Any] | None = None,
+) -> ExperimentConfig:
+    """Build an ExperimentConfig with RCAEval split_methodology and bundle checksum propagated."""
+    merged_extra = build_rcaeval_experiment_extra_params(
+        audit,
+        split_validation,
+        extra_params=extra_params,
+    )
+    return ExperimentConfig(
+        experiment_name=experiment_name,
+        run_kind=run_kind,
+        target_name=target_name,
+        dataset_path=str(dataset_path),
+        split=split,
+        seed=seed,
+        ks=list(ks),
+        extra_params=merged_extra,
+    )
+
+
+def run_rcaeval_benchmark_experiment(
+    dataset_dir: str | Path,
+    *,
+    target_name: str,
+    experiment_name: str | None = None,
+    run_kind: Literal["baseline", "ablation"] = "baseline",
+    split: SplitName | None = "test",
+    seed: int = 42,
+    use_official_splits: bool = True,
+    ks: Sequence[int] = (1, 3),
+    extra_params: Mapping[str, Any] | None = None,
+    fixture_out_path: str | Path | None = None,
+    out_root: str | Path = Path("artifacts") / "experiments",
+    experiment_id: str | None = None,
+    adapter_override: TriageAdapter | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Load an RCAEval bundle, propagate its bundle checksum and split metadata, and run."""
+    fixture, audit, split_res = load_rcaeval_benchmark_dir(
+        dataset_dir,
+        seed=seed,
+        use_official_splits=use_official_splits,
+    )
+    exp_name = experiment_name or f"rcaeval_{target_name}"
+    serialized = _canonical_json(fixture.model_dump(mode="json"))
+
+    if fixture_out_path is not None:
+        fixture_file = Path(fixture_out_path).resolve()
+        fixture_file.parent.mkdir(parents=True, exist_ok=True)
+        fixture_file.write_text(serialized, encoding="utf-8")
+        cfg = build_rcaeval_experiment_config(
+            experiment_name=exp_name,
+            run_kind=run_kind,
+            target_name=target_name,
+            dataset_path=fixture_file,
+            audit=audit,
+            split_validation=split_res,
+            split=split,
+            seed=seed,
+            ks=ks,
+            extra_params=extra_params,
+        )
+        return run_rca_experiment(
+            cfg,
+            out_root=out_root,
+            experiment_id=experiment_id,
+            adapter_override=adapter_override,
+        )
+
+    with TemporaryDirectory() as tmp_dir:
+        fixture_file = Path(tmp_dir) / "rcaeval_fixture.json"
+        fixture_file.write_text(serialized, encoding="utf-8")
+        cfg = build_rcaeval_experiment_config(
+            experiment_name=exp_name,
+            run_kind=run_kind,
+            target_name=target_name,
+            dataset_path=fixture_file,
+            audit=audit,
+            split_validation=split_res,
+            split=split,
+            seed=seed,
+            ks=ks,
+            extra_params=extra_params,
+        )
+        return run_rca_experiment(
+            cfg,
+            out_root=out_root,
+            experiment_id=experiment_id,
+            adapter_override=adapter_override,
+        )
 
 
 def run_pipeline_ablation(

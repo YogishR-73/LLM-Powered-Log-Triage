@@ -844,3 +844,52 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - Existing pre-Phase-3 artifacts under `artifacts/` lack `n_scored`/`n_scoring_failed` fields; the dashboard displays them as `None`/`N/A` rather than fabricating zeros.
 9. **Phase 5 Handoff:**
    - Proceed to **Phase 5** (benchmark expansion) when authorized, without weakening Phase 1–4 safeguards.
+
+
+### 2026-12-05 21:10 IST — Phase 5: Multi-case RCAEval Benchmark Evaluation — IMPLEMENTATION COMPLETE (REAL BENCHMARK DATA STILL REQUIRED)
+
+1. **Workspace, Branch & Base Commits:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commits verified: `988f8fe`, `a400f54`, `a3952f4`, `ed3a8dc`.
+2. **Phase 5 Status:** **IMPLEMENTATION COMPLETE — REAL BENCHMARK DATA STILL REQUIRED**
+3. **Real Benchmark Availability & Licensing:**
+   - Local `data/` contains only synthetic smoke fixtures (`synthetic_evidence_events.jsonl`, `synthetic_rca_fixture.json`, `synthetic_review1_incident.log`). No real RCAEval benchmark data is present locally.
+   - Upstream references documented in `docs/dataset_card.md`, `docs/phase5_rcaeval_benchmark.md`, and `scripts/download_rcaeval_index.py`: `https://github.com/phamquiluan/RCAEval`, `https://zenodo.org/records/14590730`, `https://arxiv.org/abs/2412.17015`, and Hugging Face `phamquiluan/RCAEval`.
+   - License terms are not verified locally in this repository snapshot; no external data was downloaded and **no real RCAEval benchmark evaluation results are claimed**.
+4. **Implemented Functionality:**
+   - `evaluation/rcaeval_loader.py`: Safe offline importer (`load_rcaeval_benchmark_dir`), privacy redaction via `src.datasets.privacy.redact_log_message`, path-traversal guards, duplicate/malformed/type validation, deterministic grouped split fallback (`assign_deterministic_splits`), and related-case leakage checks (`validate_rcaeval_splits`).
+   - `experiments/rca_experiment_runner.py`: Records `split_methodology` in `manifest.json["dataset"]` and supports multi-case execution of `majority_service` (B1), `first_error_timestamp` (B2), and `keyword_severity` (B3) with strict label-free `IncidentInput` isolation and Phase 3 failure metrics/artifacts.
+   - `docs/phase5_rcaeval_benchmark.md`: Documents dataset source/licensing status, expected bundle layout, normalization, split methodology, leakage prevention, reproduction commands, and limitations.
+   - `tests/test_phase5_rcaeval_benchmark.py`: Synthetic-bundle unit tests for loading, privacy redaction, malformed/missing/type/duplicate rejection, deterministic grouped split reproducibility, related-case and nested-context leakage rejection, B1/B2/B3 execution, partial-failure denominator accounting, deterministic ordering, and Phase 4 dashboard compatibility.
+5. **Tests Actually Executed (`.venv312`, Python 3.12.10):**
+   - Focused Phase 5 tests (`.\.venv312\Scripts\python.exe -m pytest -q tests/test_phase5_rcaeval_benchmark.py tests/test_phase5_dashboard.py`): **12 passed in 11.59s**.
+   - Full suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **513 passed, 1 skipped, 1 warning in 26.21s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+6. **Outstanding Limitations & Blockers:**
+   - Real RCAEval benchmark evaluation cannot be executed until the user verifies upstream licensing/access terms and supplies a legitimately downloaded multi-case RCAEval bundle.
+   - Experimental LLM baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`) remain gated in `PENDING_RCA_BASELINES` (out of scope for Phase 5).
+
+
+### 2026-12-05 21:44 IST — Phase 5 Review & Hardening Fixes
+
+1. **Fixes Implemented:**
+   - **Case-directory path safety (`evaluation/rcaeval_loader.py`):** Added `_validate_case_id()` to enforce safe single-directory names (rejecting `/`, `\`, `:`, NUL, `.`, `..`, and absolute/multi-part paths). Resolved `cases_root = (root / "cases").resolve()`, each `case_dir`, and `normalized_logs.jsonl`, rejecting any symlink or traversal that escapes `dataset_dir/cases/`.
+   - **Complete dataset checksum (`evaluation/rcaeval_loader.py`, `experiments/rca_experiment_runner.py`):** Replaced ground-truth-only hashing with `_compute_bundle_sha256()`, hashing sorted relative POSIX paths and SHA-256 digests of `ground_truth.json`, `dataset_metadata.json` (when present), and every case's `normalized_logs.jsonl`. Recorded `dataset_bundle_sha256` in `manifest.json["dataset"]` when passed via `extra_params`.
+   - **Strict input validation (`evaluation/rcaeval_loader.py`):** Validated `split` type (`isinstance(..., str)`) before `VALID_SPLITS` membership checks; validated `dataset_metadata.json` object type, boolean `is_synthetic`, and string metadata fields; rejected non-string/blank `candidate_services`, `group_id`, `description`, `fault_type`, `root_cause_event_id`, `severity`, and `timestamp` values instead of silently coercing to `str`.
+   - **Tests (`tests/test_phase5_rcaeval_benchmark.py`):** Added `test_rcaeval_path_traversal_and_symlink_escape_rejected`, `test_rcaeval_complete_bundle_checksum_tracks_logs_and_metadata`, and `test_rcaeval_strict_metadata_split_and_candidate_validation`.
+2. **Verification Results (`.venv312`, Python 3.12.10):**
+   - Focused Phase 5 tests (`.\.venv312\Scripts\python.exe -m pytest -q tests/test_phase5_rcaeval_benchmark.py tests/test_phase5_dashboard.py`): **15 passed in 11.27s**.
+   - Full suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **516 passed, 1 skipped, 1 warning in 17.93s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check`: exit `0`.
+
+
+### 2026-12-05 22:10 IST — Phase 5 Checksum Propagation Fix
+
+1. **Changes Implemented:**
+   - `evaluation/rcaeval_loader.py`: Added `build_rcaeval_experiment_extra_params()` to merge caller `extra_params`, preserve `split_methodology`, and automatically populate `dataset_bundle_sha256` from `LabelAuditReport.dataset_sha256` without duplicating checksum computation.
+   - `experiments/rca_experiment_runner.py`: Added `build_rcaeval_experiment_config()` and `run_rcaeval_benchmark_experiment()` so RCAEval benchmark runs automatically propagate `dataset_bundle_sha256` and `split_methodology` into `ExperimentConfig.extra_params` and `manifest.json["dataset"]`.
+   - `tests/test_phase5_rcaeval_benchmark.py`: Updated multi-case and checksum integration tests to use `build_rcaeval_experiment_config()` and `run_rcaeval_benchmark_experiment()` without manual checksum injection, verifying `manifest["dataset"]["dataset_bundle_sha256"] == audit.dataset_sha256` and preservation of custom `extra_params`.
+2. **Verification Results (`.venv312`, Python 3.12.10):**
+   - Focused Phase 5 tests (`.\.venv312\Scripts\python.exe -m pytest -q tests/test_phase5_rcaeval_benchmark.py tests/test_phase5_dashboard.py`): **15 passed in 11.49s**.
+   - Full suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **516 passed, 1 skipped, 1 warning in 24.73s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`).
+   - `git diff --check`: exit `0`.
