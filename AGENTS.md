@@ -1021,3 +1021,100 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - Commit and push only after explicit approval.
    - B2, B3, ablations, and experiment-runner registration remain separate pending tasks.
    - Do not mark B1 as smoke-tested or benchmark-evaluated based on unit tests alone.
+
+### 2026-12-08 — Task 2 Step 2: B2 Semantic-Only LLM Baseline — IMPLEMENTED (UNCOMMITTED)
+
+1. **Workspace, Branch & HEAD:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commit: `668d1a3` (`fix: harden B1 direct LLM adapter validation`)
+   - No commit and no push. B1 was reused only through its existing helpers; its behaviour was not modified.
+
+2. **Files Created / Modified:**
+   - Created: `evaluation/b2_semantic_only_llm.py`
+   - Created: `tests/test_b2_semantic_only_llm.py`
+   - Modified: `AGENTS.md` (this handoff)
+   - Not modified: any Member 3 file, `evaluation/b1_direct_llm.py`, `evaluation/pipeline_adapter.py`, `evaluation/schemas.py`, `evaluation/capabilities.py`, `experiments/rca_experiment_runner.py`.
+
+3. **Actual Retrieval Interface Used:**
+   - `src/retrieval/event_retriever.py::HybridEventRetriever` — the existing Member 3 hybrid retriever, restricted to its semantic channel.
+   - Index construction: `HybridEventRetriever(events, semantic_encoder=...)`, where `events` are `EventSnapshot` objects obtained from `EventStore(ingest_lines(case.log_lines, source_name=case.case_id, config=IngestConfig()).events)` (Member 1 ingestion, Member 3 evidence snapshot type).
+   - Query call: `search(query, top_k=..., services=None, severities=None, lexical_weight=0.0, semantic_weight=1.0)` returning `RetrievalHit` values exposing `.event: EventSnapshot`, `.retrieval_score`, `.semantic_score`, `.retrieval_sources`.
+   - Not used: `src/retrieval/dependency_expansion.py`, `src/graphs/*`, `src/verification/*`, `src/rca/*`, `src/pipeline/incident_runner.py`, `src/llm/hypothesis_generation.py`.
+   - A local semantic encoder is required (`encode(texts)` or callable). Without one, construction raises `ValueError` instead of silently degrading to lexical-only retrieval; `retriever_factory` exists for tests and for swapping in another retrieval implementation.
+
+4. **B2 Design, Data Flow and Prompt Version:**
+   - Method name `B2_semantic_only_llm`, prompt version `b2-semantic-only-llm-v1`.
+   - Flow: label-free `IncidentInput` -> `ingest_lines` -> `EventStore` snapshots -> deterministic query -> semantic-only retrieval -> bounded evidence records -> strict JSON prompt -> `LLMClient.complete(response_format={"type": "json_object"}, temperature=0.0)` -> strict JSON parse plus `DirectServiceRanking` validation -> `IncidentPrediction(status="ok", ...)`.
+   - Query (`build_semantic_query`): the highest-severity parsed messages (FATAL, ERROR, WARN, INFO, DEBUG, then input order), deduplicated, capped at `max_query_messages=8`, with a raw-line fallback when ingestion parses nothing.
+   - Evidence (`select_semantic_evidence`): hits ordered by descending `retrieval_score` then `event_id`, capped at `max_evidence_events=16`, rendered as `event_id`, `service`, `severity`, `timestamp_iso`, `message`, `retrieval_score`, `semantic_score`, `retrieval_sources`.
+   - Prompt payload has exactly three keys: `case_id`, `candidate_services`, `retrieved_evidence`, after the untrusted-data marker. The system prompt states that semantic relevance is not causal evidence or a probability.
+   - Shared adapter conventions imported unchanged from B1: `DirectServiceRanking`, `_loads_strict_json`, `_dumps_prompt_json`, `_is_provider_timeout`, `_token_usage`, `_PROVIDER_TIMEOUT_MESSAGE`.
+   - `raw_output` records prompt version, model, temperature, response format, and retrieval metadata (component, modality, weights, encoder name, indexed/retrieved/evidence counts, retrieved event IDs). `cited_event_ids` stays empty because the strict output contract has no citation field.
+   - Distinction from B1: B1 sends raw log lines; B2 sends only semantically retrieved evidence. Distinction from B3: no dependency expansion, no temporal-graph reasoning, no polarity, no hypothesis generation, no verification, no ranking, and no per-service evidence fan-out.
+
+5. **Label-Leakage Safeguards:**
+   - `ensure_incident_input()` rejects any non-`IncidentInput` object (including a full `IncidentCase`) before retrieval or any client call.
+   - Retrieval is built only from the case's parsed log lines; the query uses parsed severity and message text only.
+   - No `services=` filter is applied, so evidence is never selected by label; ranking validity is still restricted to `candidate_services` by `DirectServiceRanking`.
+   - Prompt payload excludes `context`, `description`, `fault_type`, `root_cause_service`, `root_cause_event_id`, `split`, and every scorer-only field.
+   - Strict JSON parsing rejects duplicate keys and `NaN`/`Infinity`/`-Infinity`; unknown, duplicate, padded, non-string, or out-of-candidate service names are rejected as invalid output.
+   - Provider timeouts are normalised to a sanitized builtin `TimeoutError`; other provider errors propagate unchanged.
+   - Retrieval failures are wrapped in `SemanticRetrievalError` carrying only the failure type name (never the original exception text), so encoder or provider messages cannot copy credentials into artifacts. `MemoryError` and `NotImplementedError` propagate.
+   - Token usage uses only provider-reported counts (omitted when both are missing, partial counts never invented); cost and pricing are never fabricated.
+
+6. **Tests (`tests/test_b2_semantic_only_llm.py`, 30 offline tests; the initial suite had 17 — see items 10–11 for the 13 items added by the corrective audits):**
+   - Successful retrieval and prediction with the real `HybridEventRetriever` and a deterministic local encoder.
+   - Retrieval receives only label-free input (recorded snapshots, query, and search kwargs; a full `IncidentCase` is rejected before retrieval).
+   - Prompt contains retrieved semantic evidence and candidate services (exact payload keys and record fields).
+   - Ground-truth sentinel values never reach retrieval, queries, or prompts (fixture-based run).
+   - Empty retrieval results and an empty/zero-event index still produce predictions.
+   - Invalid JSON (truncated, duplicate keys, `NaN`, `Infinity`) and invalid ranking outputs (out-of-candidate, duplicate, padded, wrong type, extra field, missing field).
+   - Empty ranking is a successful prediction.
+   - Provider timeouts (`APITimeoutError`, `ReadTimeout`, `TimeoutError`) become sanitized `TimeoutError` values and are recorded per case as `timeout`.
+   - Retrieval failures become `SemanticRetrievalError` per case without aborting later cases; `MemoryError`/`NotImplementedError` propagate.
+   - Token usage: unknown, partial, and zero provider reports.
+   - Secret non-leakage from client and encoder attributes into prompts, snapshots, and `raw_output`.
+   - Determinism with fixed components (identical prompts, rankings, and `raw_output` across runs).
+   - Query-builder ordering/dedup/fallback and evidence ordering/capping.
+   - Non-finite scores (`NaN`, `+inf`, `-inf`) in `retrieval_score` or `semantic_score` are rejected with `ValueError` before ordering and prompt construction, while `semantic_score=None` is still accepted (item 10).
+   - Score type gate: numeric strings (`"0.5"`) and booleans are rejected, while finite `int`/`float` scores are accepted (item 11).
+
+7. **Commands and Actual Results (`.venv312`, Python 3.12.10):**
+   - **Current result (supersedes the initial run below; includes the corrections recorded in items 10–11):**
+     - `.venv312/Scripts/python.exe -m pytest tests/test_b2_semantic_only_llm.py -q` -> exit `0`, **30 passed in 3.17s**.
+     - `.venv312/Scripts/python.exe -m pytest -q` -> exit `0`, **575 passed, 1 skipped, 1 warning in 24.10s**. The single warning is the pre-existing sklearn `ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`; the skip depends on the unavailable HDFS_2k dataset.
+     - `.venv312/Scripts/python.exe -m compileall -q src tests examples evaluation experiments app` -> exit `0`.
+     - `git diff --check` -> exit `0`.
+   - **Initial implementation verification (historical only — the 17-test suite before the corrective audits; not the current result):** focused `pytest tests/test_b2_semantic_only_llm.py -v` -> exit `0`, `17 passed in 2.31s`; full `pytest -q` -> exit `0`, `562 passed, 1 skipped, 1 warning in 28.61s`.
+
+8. **Known Limitations:**
+   - The retrieval query is derived from the incident's own highest-severity messages, so those events are partly self-similar and tend to rank highest. This is a deterministic, label-free heuristic, not calibrated relevance.
+   - Evidence is capped globally; candidates without a hit receive no evidence, and only B3 adds per-service or dependency fan-out.
+   - `lexical_weight=0.0` means no lexical fallback: if the encoder returns non-positive similarity, retrieval legitimately returns no evidence.
+   - `cited_event_ids` is always empty because the strict B1-compatible output contract has no citation field; retrieved IDs are recorded as metadata only.
+   - Tests use synthetic logs and a stand-in encoder; no real model, provider, or benchmark dataset was exercised, and no B2 metrics are claimed.
+   - `evaluation/capabilities.py` was intentionally left unchanged: B2 is not registered in `IMPLEMENTED_LLM_ADAPTERS`, and no `smoke_tested`/`benchmark_evaluated` flag was set. Unit tests alone are not smoke-test or benchmark evidence.
+   - B2 is not registered in `experiments/rca_experiment_runner.py`, so `B2_semantic_only_llm` remains outside the experiment runner.
+
+9. **Exact Next Steps:**
+   1. Await review and explicit approval; do not commit or push before that.
+   2. If approved, commit `evaluation/b2_semantic_only_llm.py`, `tests/test_b2_semantic_only_llm.py`, and this handoff as a focused commit.
+   3. Then implement the B3 evidence-grounded adapter as a separate task, reusing the same label-free boundary and strict output conventions.
+   4. Then implement the LLM ablations, and only afterwards register the adapters in the experiment runner and set capability flags (`adapter_exists` first; `smoke_tested`/`benchmark_evaluated` only after those runs actually exist).
+
+10. **Corrective audit — non-finite retrieval scores (2026-12-08):**
+    - **Gap found:** `select_semantic_evidence()` sorted hits and copied their scores into the prompt without validating them. `RetrievalHit` is a plain frozen dataclass with no score validation, so a hit carrying `NaN`, `+inf`, `-inf` or a non-numeric score could corrupt evidence ordering and prompt content instead of failing.
+    - **Fix:** added `_finite_score(value, field_name, event_id)`, which converts a score with `float()` and raises a clear `ValueError` for non-numeric input or a non-finite result. `select_semantic_evidence()` now validates every hit's `retrieval_score` (must be finite) and `semantic_score` (`None` allowed, otherwise finite) for all hits **before** sorting or truncation. Malformed hits are rejected, never dropped, and scores are never normalised or replaced.
+    - **De-duplication:** the previous `math.isfinite(float(...))` check in `_search()` was removed so score validity is enforced exactly once, at the evidence-selection boundary; `_search()` still enforces the returned-object contract (`Sequence` of `RetrievalHit` with `EventSnapshot` events).
+    - **Tests added (`tests/test_b2_semantic_only_llm.py`, 10 new items; suite is now 27 tests):** `NaN`/`+inf`/`-inf` in `retrieval_score` rejected during selection (with a valid hit present, proving no silent discard); `NaN`/`+inf`/`-inf` in `semantic_score` rejected; `semantic_score=None` still accepted and preserved as `None`; parametrised adapter cases for all six invalid-score combinations asserting `ValueError` is raised before prompt construction (the fake client is never called, though retrieval did run); and a harness case proving an invalid score becomes a per-case `error` recorded with `error_type="ValueError"` while the following case still succeeds.
+    - **Unchanged:** behaviour for valid retrieval hits (ordering, caps, prompt fields, token handling, timeout and retrieval-failure mapping) is identical. B2 remains **not** registered in `IMPLEMENTED_LLM_ADAPTERS`, **not** smoke-tested, **not** benchmark-evaluated, and **not** wired into the experiment runner. No Member 1/Member 3, B1, schema, pipeline-adapter, capability or experiment-registration file was touched.
+    - **Verification (`.venv312`, Python 3.12.10):** focused `pytest tests/test_b2_semantic_only_llm.py -q` -> exit `0`, **27 passed in 2.91s**; full `pytest -q` -> exit `0`, **572 passed, 1 skipped, 1 warning in 23.41s** (same pre-existing sklearn `ConvergenceWarning`); `compileall -q src tests examples evaluation experiments app` -> exit `0`; `git diff --check` -> exit `0`. Nothing was staged, committed or pushed.
+
+11. **Corrective audit — score type gate (2026-12-08):**
+    - **Gap found:** `_finite_score()` gated only on `float()` conversion, so it accepted anything convertible to a float — notably numeric strings (`"0.5"`) and booleans (`True` became `1.0`, since `bool` subclasses `int`). A malformed score could therefore be silently reinterpreted instead of rejected.
+    - **Fix:** `_finite_score()` now requires `numbers.Real` and explicitly excludes `bool`; `float()` is called only after that gate (the conversion stays wrapped so an unusual `Real` that refuses conversion still raises `ValueError`). Non-`Real` values raise `ValueError` naming the field, the event ID and the received type (`got str`, `got bool`, ...). `NaN`/`+inf`/`-inf` still raise the separate finiteness `ValueError`. Finite `int` and `float` scores are accepted and still normalised to `float`; nothing is parsed from strings or coerced from booleans.
+    - **Compatibility:** Member 3's `HybridEventRetriever` stores plain `float` scores (`float(fused_scores[idx])`, `float(semantic_scores[idx])` or `None`), and `numpy` floating scalars are `numbers.Real` too, so no valid retrieval output is affected. `Decimal`-style scores were never produced by retrieval.
+    - **Tests added (`tests/test_b2_semantic_only_llm.py`, 3 new items; suite is now 30 tests):** numeric string `"0.5"` rejected in `retrieval_score` and in `semantic_score`; boolean `True` rejected in both fields; finite integers (`1`, `0`) still accepted and normalised to `float`. The `_hit_with_scores` helper parameters are now typed `object` so the invalid-score cases need no type suppression.
+    - **Unchanged:** valid-score ordering, evidence capping, `semantic_score=None` handling, prompt contents, retrieval behaviour, and all timeout/retrieval-failure mappings. B2 remains **not** registered, **not** smoke-tested, **not** benchmark-evaluated. No Member 1/Member 3, B1, schema, pipeline-adapter, capability or experiment-registration file was touched.
+    - **Verification (`.venv312`, Python 3.12.10):** focused `pytest tests/test_b2_semantic_only_llm.py -q` -> exit `0`, **30 passed in 3.17s**; full `pytest -q` -> exit `0`, **575 passed, 1 skipped, 1 warning in 24.10s** (same pre-existing sklearn `ConvergenceWarning`); `compileall -q src tests examples evaluation experiments app` -> exit `0`; `git diff --check` -> exit `0`. Nothing was staged, committed or pushed.
