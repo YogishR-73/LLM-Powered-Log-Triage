@@ -986,3 +986,38 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - Add ablations only after those adapters exist.
    - Register the LLM baselines in the experiment runner only after the adapter contracts are accepted.
    - Keep `adapter_exists` / `smoke_tested` / `benchmark_evaluated` accurate in `evaluation/capabilities.py`; do not mark B1 smoke-tested or benchmark-evaluated from unit tests alone.
+
+### 2026-12-08 - Task 2 Step 1: B1 Direct LLM Adapter Audit and Hardening - REVIEWED; COMMIT PENDING
+
+1. **Checkpoint:**
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Existing B1 implementation commit: `3779649` (`feat: add B1 direct LLM evaluation adapter`).
+   - The original B1 adapter and tests are already committed. Current changes are additional audit and hardening changes.
+   - Audit changes remain uncommitted; no commit or push has been made.
+
+2. **Audit Changes:**
+   - Improved provider-timeout recognition using exception class names across the exception MRO. Recognized provider timeouts are normalized to a sanitized built-in `TimeoutError`.
+   - Strict JSON parsing rejects `NaN`, `Infinity`, and `-Infinity`, while retaining duplicate-key rejection.
+   - Prompt JSON serialization detects lone Unicode surrogates and falls back to ASCII-escaped JSON when UTF-8 encoding fails. Normal non-ASCII text remains preserved.
+   - Added tests covering timeout classification, strict JSON, Unicode edge cases, token usage, prompt label-leakage protection, invalid outputs, and exception propagation.
+   - Token usage is omitted when both token counts are unavailable; partial usage reports only the known count.
+
+3. **Verification:**
+   - Independently verified focused B1 tests: **23 passed** in 2.59 seconds.
+   - Independently verified full suite: **545 passed, 1 skipped, 1 warning** in 18.85 seconds.
+   - The warning is the sklearn `ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`.
+   - Locally confirmed: `compileall` completed successfully.
+   - Locally confirmed: `git diff --check` completed successfully after removing the extra blank line at EOF.
+
+4. **Review and Working-Tree Changes:**
+   - Reviewed the changes in `evaluation/b1_direct_llm.py`, `tests/test_b1_direct_llm.py`, and this handoff entry; no blocking issue was identified in the diffs shared.
+   - Modified: `evaluation/b1_direct_llm.py`
+   - Modified: `tests/test_b1_direct_llm.py`
+   - Modified: `AGENTS.md`
+   - No Member 3 source files changed.
+
+5. **Next Actions:**
+   - Perform the final working-tree and diff check.
+   - Commit and push only after explicit approval.
+   - B2, B3, ablations, and experiment-runner registration remain separate pending tasks.
+   - Do not mark B1 as smoke-tested or benchmark-evaluated based on unit tests alone.
