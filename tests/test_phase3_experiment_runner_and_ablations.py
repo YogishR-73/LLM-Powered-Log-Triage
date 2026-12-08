@@ -148,7 +148,7 @@ def test_blocked_llm_baseline_and_unsupported_baseline_rejected(tmp_path: Path) 
         target_name="B1_direct_llm",
         dataset_path=str(SYNTHETIC_RCA_FIXTURE),
     )
-    with pytest.raises(NotImplementedError, match="blocked pending teammate modules"):
+    with pytest.raises(NotImplementedError, match="Member 4 adapter is pending implementation"):
         run_rca_experiment(blocked_cfg, out_root=tmp_path)
 
     bad_cfg = ExperimentConfig(

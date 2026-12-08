@@ -10,7 +10,8 @@ Member 3's integrated pipeline is implemented in ``src.pipeline.incident_runner`
 (``run_incident_pipeline``) and ``src.evaluation.blind_predictions``. The
 experimental LLM baselines (``B1_direct_llm``, ``B2_semantic_only_llm``,
 ``B3_evidence_grounded_llm``) remain explicitly gated in ``PENDING_RCA_BASELINES``
-until wired into the experiment runner.
+until their Member 4 evaluation adapters are implemented and wired into the
+experiment runner.
 """
 from __future__ import annotations
 
@@ -324,48 +325,51 @@ PENDING_RCA_BASELINES: dict[str, PendingRCABaselineSpec] = {
         baseline_id="B1_direct_llm",
         display_name="Baseline B1 — Direct LLM",
         description="Raw/preprocessed incident logs passed directly to an LLM for ranked RCA.",
-        status="blocked",
+        status="pending_adapter",
         required_modules=(
             "src/llm/client.py",
-            "src/llm/prompts.py",
+            "src/llm/hypothesis_generation.py",
             "src/llm/schemas.py",
-            "src/pipeline/incident_pipeline.py",
+            "src/pipeline/incident_runner.py",
         ),
     ),
     "B2_semantic_only_llm": PendingRCABaselineSpec(
         baseline_id="B2_semantic_only_llm",
         display_name="Baseline B2 — Semantic-Only LLM",
         description="Structured events and semantic clusters without temporal/dependency graph evidence.",
-        status="blocked",
+        status="pending_adapter",
         required_modules=(
             "src/llm/client.py",
-            "src/llm/prompts.py",
+            "src/llm/hypothesis_generation.py",
             "src/llm/schemas.py",
-            "src/pipeline/incident_pipeline.py",
+            "src/retrieval/event_retriever.py",
+            "src/pipeline/incident_runner.py",
         ),
     ),
     "B3_evidence_grounded_llm": PendingRCABaselineSpec(
         baseline_id="B3_evidence_grounded_llm",
         display_name="Baseline B3 — Evidence-Grounded LLM",
         description="Full evidence package + LLM hypothesis generation + verification + RCA ranking.",
-        status="blocked",
+        status="pending_adapter",
         required_modules=(
             "src/llm/client.py",
-            "src/llm/prompts.py",
+            "src/llm/hypothesis_generation.py",
             "src/llm/schemas.py",
-            "src/evidence/verifier.py",
-            "src/ranking/rca_ranker.py",
-            "src/pipeline/incident_pipeline.py",
+            "src/retrieval/event_retriever.py",
+            "src/retrieval/dependency_expansion.py",
+            "src/verification/evidence_verifier.py",
+            "src/rca/ranking.py",
+            "src/pipeline/incident_runner.py",
         ),
     ),
 }
 
 
 def build_pending_rca_baseline(baseline_id: str) -> Any:
-    """Explicitly refuse to instantiate blocked LLM baselines."""
+    """Explicitly refuse to instantiate unimplemented Member 4 LLM baseline adapters."""
     spec = PENDING_RCA_BASELINES.get(baseline_id)
     if spec is None:
         raise ValueError(f"unknown pending baseline: {baseline_id!r}")
     raise NotImplementedError(
-        f"{spec.display_name} is blocked pending teammate modules: {', '.join(spec.required_modules)}"
+        f"{spec.display_name} Member 4 adapter is pending implementation (core modules: {', '.join(spec.required_modules)})"
     )

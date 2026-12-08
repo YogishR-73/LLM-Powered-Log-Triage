@@ -174,10 +174,22 @@ SUPPORTED_ABLATIONS: dict[str, AblationSpec] = {
 }
 
 PENDING_ABLATIONS: dict[str, str] = {
-    "llm_ablate_no_semantic": "Blocked on Member 3 src/llm/ and src/pipeline/incident_pipeline.py.",
-    "llm_ablate_no_temporal": "Blocked on Member 3 src/llm/ and src/pipeline/incident_pipeline.py.",
-    "llm_ablate_no_dependency": "Blocked on Member 3 src/llm/ and src/pipeline/incident_pipeline.py.",
-    "llm_ablate_no_verification": "Blocked on Member 3 src/evidence/verifier.py.",
+    "llm_ablate_no_semantic": (
+        "Pending Member 4 LLM ablation adapter (uses src/llm/hypothesis_generation.py, "
+        "src/retrieval/event_retriever.py, and src/pipeline/incident_runner.py)."
+    ),
+    "llm_ablate_no_temporal": (
+        "Pending Member 4 LLM ablation adapter (uses src/llm/hypothesis_generation.py "
+        "and src/pipeline/incident_runner.py)."
+    ),
+    "llm_ablate_no_dependency": (
+        "Pending Member 4 LLM ablation adapter (uses src/retrieval/dependency_expansion.py "
+        "and src/pipeline/incident_runner.py)."
+    ),
+    "llm_ablate_no_verification": (
+        "Pending Member 4 LLM ablation adapter (uses src/verification/evidence_verifier.py, "
+        "src/rca/ranking.py, and src/pipeline/incident_runner.py)."
+    ),
 }
 
 

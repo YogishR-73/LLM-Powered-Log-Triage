@@ -82,10 +82,13 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
         c8.metric("Robustness Passed", f"{latest_rob.n_passed}/{latest_rob.n_scenarios}")
     else:
         c8.metric("Robustness Passed", "Unavailable")
-    c9.metric(
-        "LLM Baselines",
-        "Available" if (snapshot.llm_status and snapshot.llm_status.llm_available) else "Blocked",
-    )
+    llm_label = "Blocked"
+    if snapshot.llm_status:
+        if snapshot.llm_status.llm_available:
+            llm_label = "Available"
+        elif snapshot.llm_status.core_components_exist:
+            llm_label = "Pending Adapter"
+    c9.metric("LLM Baselines", llm_label)
 
     st.subheader("Evaluation Case & Failure Overview")
     ec1, ec2, ec3, ec4, ec5, ec6, ec7 = st.columns(7)
@@ -426,13 +429,19 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
     st.header("8. Dataset Provenance & LLM Availability")
     if snapshot.llm_status:
         if snapshot.llm_status.llm_available:
-            st.success("All required LLM modules are present for integration.")
+            st.success("Member 3 core APIs and Member 4 LLM adapters are integrated.")
+        elif snapshot.llm_status.core_components_exist:
+            st.info(
+                "Member 3 core APIs (`src/llm`, `src/retrieval`, `src/verification`, `src/rca`, `src/pipeline`) "
+                "are present; Member 4 LLM baseline/ablation adapters are **pending implementation**."
+            )
         else:
             st.warning(
                 "LLM RCA baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`) "
-                "are **BLOCKED** pending teammate modules."
+                "are **BLOCKED** pending core Member 3 APIs."
             )
-        st.dataframe(pd.DataFrame(snapshot.llm_status.blocked_baselines), use_container_width=True)
+        capability_rows = snapshot.llm_status.capabilities or snapshot.llm_status.blocked_baselines
+        st.dataframe(pd.DataFrame(capability_rows), use_container_width=True)
 
 
 if __name__ == "__main__":

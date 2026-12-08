@@ -114,9 +114,12 @@ def test_real_repo_artifacts_discovery_provenance_and_llm_status() -> None:
     assert snap.dataset_classification == "synthetic"
 
     llm = inspect_llm_availability(REPO_ROOT)
+    assert llm.core_components_exist is True
+    assert llm.adapters_implemented is False
     assert llm.llm_available is False
-    assert len(llm.missing_modules) > 0
-    assert all(b["status"] == "blocked" for b in llm.blocked_baselines)
+    assert llm.missing_modules == []
+    assert all(b["status"] == "pending_adapter" for b in llm.blocked_baselines)
+    assert all(b["core_components_exist"] is True and b["adapter_exists"] is False for b in llm.blocked_baselines)
 
 
 def test_streamlit_dashboard_app_renders_empty_and_real_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

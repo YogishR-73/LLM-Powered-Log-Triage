@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from evaluation.baselines import PENDING_RCA_BASELINES
+from evaluation.capabilities import inspect_capabilities
 from experiments.rca_experiment_runner import (
     SUPPORTED_ABLATIONS,
     SUPPORTED_CLUSTERING_BASELINES,
@@ -113,11 +113,15 @@ class PerformanceBundle:
 
 @dataclass(frozen=True)
 class LLMStatusInfo:
-    """Live inspection of whether LLM RCA baselines are unblocked."""
+    """Live inspection of Member 3 core APIs and Member 4 LLM adapter readiness."""
 
     llm_available: bool
     missing_modules: list[str]
     blocked_baselines: list[dict[str, Any]]
+    core_components_exist: bool = False
+    adapters_implemented: bool = False
+    core_components: dict[str, dict[str, Any]] = field(default_factory=dict)
+    capabilities: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -137,31 +141,38 @@ class DashboardSnapshot:
 
 
 def inspect_llm_availability(repo_root: str | Path) -> LLMStatusInfo:
-    """Check actual repository files to determine if LLM baselines remain blocked."""
+    """Inspect Member 3 public APIs and Member 4 LLM adapter/benchmark readiness."""
     root = Path(repo_root).resolve()
-    required = [
-        "src/llm/client.py",
-        "src/llm/prompts.py",
-        "src/llm/schemas.py",
-        "src/evidence/verifier.py",
-        "src/ranking/rca_ranker.py",
-        "src/pipeline/incident_pipeline.py",
-    ]
-    missing = [rel for rel in required if not (root / rel).is_file()]
-    blocked = [
-        {
-            "baseline_id": spec.baseline_id,
-            "display_name": spec.display_name,
-            "status": "blocked" if missing else "ready_for_integration",
-            "required_modules": list(spec.required_modules),
-            "missing_modules": [m for m in spec.required_modules if not (root / m).is_file()],
-        }
-        for spec in PENDING_RCA_BASELINES.values()
-    ]
+    report = inspect_capabilities(root)
+
+    baseline_rows: list[dict[str, Any]] = []
+    for cap in report.capabilities:
+        if cap.kind != "baseline":
+            continue
+        baseline_rows.append(
+            {
+                "baseline_id": cap.capability_id,
+                "display_name": cap.display_name,
+                "status": cap.status,
+                "core_components_exist": cap.core_components_exist,
+                "adapter_exists": cap.adapter_exists,
+                "smoke_tested": cap.smoke_tested,
+                "benchmark_evaluated": cap.benchmark_evaluated,
+                "required_modules": list(cap.required_modules),
+                "missing_components": list(cap.missing_components),
+            }
+        )
+
     return LLMStatusInfo(
-        llm_available=len(missing) == 0,
-        missing_modules=missing,
-        blocked_baselines=blocked,
+        llm_available=report.llm_available,
+        missing_modules=[
+            report.core_components[comp].module_path for comp in report.missing_components
+        ],
+        blocked_baselines=baseline_rows,
+        core_components_exist=report.core_components_exist,
+        adapters_implemented=report.adapters_implemented,
+        core_components={k: v.to_dict() for k, v in report.core_components.items()},
+        capabilities=[cap.to_dict() for cap in report.capabilities],
     )
 
 

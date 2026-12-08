@@ -921,3 +921,36 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
    - Remote GitHub Actions were not run in this local verification (`.github/workflows/pr-checks.yml` is configured for Python 3.12).
    - The historical `artifacts/review1_synthetic_smoke` mismatch (`4/13` hashes OK, `9` mismatches) remains unresolved and must not be modified during investigation.
    - **Final Release Status:** **Partial Research Release**.
+
+
+### 2026-12-08 19:03 IST — Completion Plan Task 1: Capability Detection & Stale Integration References — COMPLETE
+
+1. **Workspace, Branch & Base Commit:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - Base commit: `96d7606` (`fix: preserve artifact bytes across Windows checkouts`)
+2. **Task 1 Status:** **COMPLETE** (Task 2 B1/B2/B3 LLM adapters not started).
+3. **Summary of Changes:**
+   - Created `evaluation/capabilities.py` (`inspect_core_apis`, `inspect_capabilities`, `CORE_API_SPECS`, `LLM_CAPABILITY_SPECS`, `CapabilityState`, `CapabilityReport`) to verify Member 3 public APIs in `src.llm`, `src.retrieval`, `src.verification`, `src.rca`, and `src.pipeline` via module imports and symbol checks, and to track four distinct states (`core_components_exist`, `adapter_exists`, `smoke_tested`, `benchmark_evaluated`).
+   - Updated `evaluation/baselines.py` (`PENDING_RCA_BASELINES`, `build_pending_rca_baseline`) to replace obsolete Member 3 paths (`src/llm/prompts.py`, `src/evidence/verifier.py`, `src/ranking/rca_ranker.py`, `src/pipeline/incident_pipeline.py`) with actual paths and set `status="pending_adapter"`.
+   - Updated `experiments/rca_experiment_runner.py` (`PENDING_ABLATIONS`) to replace obsolete `"Blocked on Member 3 ..."` messages with accurate `"Pending Member 4 LLM ablation adapter ..."` descriptions referencing real Member 3 modules.
+   - Updated `evaluation/dashboard_data.py` (`LLMStatusInfo`, `inspect_llm_availability`) and `app/dashboard.py` to use `inspect_capabilities` and display `"Pending Adapter"` vs `"Blocked"` vs `"Available"` without claiming adapters are complete merely because Member 3 modules exist.
+   - Updated `tests/test_phase2_baselines_and_metrics.py`, `tests/test_phase3_experiment_runner_and_ablations.py`, `tests/test_phase5_dashboard.py`, and added `tests/test_task1_capabilities.py`.
+4. **Verification Results:**
+   - **Python 3.12.10 (`.venv312\Scripts\python.exe`):**
+     - Focused Task 1 suite (`tests/test_task1_capabilities.py tests/test_phase2_baselines_and_metrics.py tests/test_phase3_experiment_runner_and_ablations.py tests/test_phase5_dashboard.py`): **39 passed in 20.75s**.
+     - `.\.venv312\Scripts\python.exe -m compileall -q src evaluation experiments app tests`: exit `0`.
+     - Full `pytest` suite (`.\.venv312\Scripts\python.exe -m pytest -q`): **522 passed, 1 skipped, 1 warning in 17.77s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`; skipped test depends on unavailable HDFS_2k dataset).
+     - `git diff --check`: exit `0`.
+   - **Python 3.14.3 (`python`):**
+     - Focused Task 1 suite: **39 passed in 12.23s**; full suite: **522 passed, 1 skipped, 1 warning in 20.57s**.
+5. **Files Created & Modified:**
+   - Created: `evaluation/capabilities.py`, `tests/test_task1_capabilities.py`
+   - Modified: `evaluation/baselines.py`, `evaluation/dashboard_data.py`, `experiments/rca_experiment_runner.py`, `app/dashboard.py`, `tests/test_phase2_baselines_and_metrics.py`, `tests/test_phase3_experiment_runner_and_ablations.py`, `tests/test_phase5_dashboard.py`, `AGENTS.md`
+6. **Current Status & Next Steps for New Antigravity Account:**
+   - **Task 1 Status:** **COMPLETE** (committed on `feature/member4-evaluation-system-pr` with `feat: add API-based Member 4 capability detection`).
+   - **Task 2 Status:** **NOT STARTED** — no B1/B2/B3 LLM adapters or ablations have been implemented.
+   - **First Action for Task 2:**
+     1. Confirm clean checkout on `feature/member4-evaluation-system-pr`.
+     2. Read `AGENTS.md` and inspect the public interfaces of Member 3's modules: `src/llm/client.py`, `src/llm/hypothesis_generation.py`, `src/llm/schemas.py`, `src/retrieval/event_retriever.py`, `src/retrieval/dependency_expansion.py`, `src/verification/evidence_verifier.py`, `src/rca/ranking.py`, and `src/pipeline/incident_runner.py`.
+     3. Design and implement the B1 (direct LLM), B2 (semantic-only LLM), and B3 (evidence-grounded LLM) adapters against `TriageAdapter` using label-free `IncidentInput` and fake-client unit tests.

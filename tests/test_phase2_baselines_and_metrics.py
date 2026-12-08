@@ -380,8 +380,8 @@ def test_pending_llm_baselines_are_explicitly_blocked() -> None:
         "B3_evidence_grounded_llm",
     }
     for baseline_id in PENDING_RCA_BASELINES:
-        assert PENDING_RCA_BASELINES[baseline_id].status == "blocked"
-        with pytest.raises(NotImplementedError, match="blocked pending teammate modules"):
+        assert PENDING_RCA_BASELINES[baseline_id].status == "pending_adapter"
+        with pytest.raises(NotImplementedError, match="Member 4 adapter is pending implementation"):
             build_pending_rca_baseline(baseline_id)
 
 
