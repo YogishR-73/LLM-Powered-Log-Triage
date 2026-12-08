@@ -954,3 +954,35 @@ After presenting that audit, proceed with the Phase 1 deliverables without modif
      1. Confirm clean checkout on `feature/member4-evaluation-system-pr`.
      2. Read `AGENTS.md` and inspect the public interfaces of Member 3's modules: `src/llm/client.py`, `src/llm/hypothesis_generation.py`, `src/llm/schemas.py`, `src/retrieval/event_retriever.py`, `src/retrieval/dependency_expansion.py`, `src/verification/evidence_verifier.py`, `src/rca/ranking.py`, and `src/pipeline/incident_runner.py`.
      3. Design and implement the B1 (direct LLM), B2 (semantic-only LLM), and B3 (evidence-grounded LLM) adapters against `TriageAdapter` using label-free `IncidentInput` and fake-client unit tests.
+
+
+### 2026-12-08 20:37 IST — Task 2 Step 1: B1 Direct LLM Adapter harness-test correction — STOPPED AFTER TEST FIX
+
+1. **Workspace, Branch & HEAD:**
+   - Workspace: `C:\Users\yogis\OneDrive\Desktop\P2 Mini Project\LLM-Powered-Log-Triage-clean`
+   - Branch: `feature/member4-evaluation-system-pr`
+   - HEAD: `16cd35edc1ef3594452109a665e0d2d0c66cc321` (`feat: add API-based Member 4 capability detection`)
+   - Uncommitted: `evaluation/b1_direct_llm.py`, `tests/test_b1_direct_llm.py` (untracked), `AGENTS.md` (this log). No commit or push.
+2. **What the interrupted session had already done:**
+   - `evaluation/b1_direct_llm.py` implements `DirectLLMBaseline` (`B1_direct_llm`, prompt version `b1-direct-llm-v1`) against an injected `LLMClient`. It builds prompts from `IncidentInput.case_id`, `candidate_services`, and `log_lines` only, validates `ranked_services` with `DirectServiceRanking`, and returns `IncidentPrediction`.
+   - The harness test `test_harness_records_invalid_output_without_aborting_later_cases` originally used `assert "root_cause_service" not in combined_prompts or True` against an empty string (always true).
+   - The interrupted edit replaced that with a `SequenceClient` that stored message contents and checked `_FORBIDDEN_PROMPT_KEYS` were absent. That edit was present in the working tree. It did not check that each captured prompt contained that case's logs and candidate services, and it did not parse the payload against `IncidentCase.to_input()`.
+3. **Correction applied in this session (`tests/test_b1_direct_llm.py` only):**
+   - `SequenceClient.complete()` now stores the same call records as `FakeLLMClient` (`messages`, `response_format`, `temperature`).
+   - The harness fixture cases carry distinct log lines, candidate order, and ground-truth sentinels (`description`, `fault_type`, `root_cause_event_id`).
+   - Assertions parse the user message captured from `complete()` and compare that JSON to the label-free fields of `case.to_input()` for each case. They require the case log lines and candidate services to be present, require forbidden key names and ground-truth sentinels to be absent, and require the two captured payloads to differ.
+4. **Verification (`.venv312`, Python 3.12.10):**
+   - `.\.venv312\Scripts\python.exe -m pytest tests/test_b1_direct_llm.py -v` -> exit `0`, **11 passed in 1.95s**.
+   - `.\.venv312\Scripts\python.exe -m pytest -q` -> exit `0`, **533 passed, 1 skipped, 1 warning in 17.51s** (`ConvergenceWarning` in `tests/test_log_intelligence.py::test_kmeans_requires_k_and_caps_at_n`; skipped test depends on unavailable HDFS_2k dataset).
+   - `.\.venv312\Scripts\python.exe -m compileall -q src tests examples evaluation experiments app` -> exit `0`.
+   - `git diff --check` -> exit `0`.
+5. **Intentionally not done:**
+   - B2 and B3 adapters, ablations, and experiment-runner registration of `B1_direct_llm`.
+   - Capability flags `smoke_tested` and `benchmark_evaluated` for B1.
+   - Member 3 source files were not modified.
+6. **Remaining work for Task 2:**
+   - Review the uncommitted B1 adapter and tests, then commit when requested.
+   - Implement B2 (semantic-only LLM) and B3 (evidence-grounded LLM) adapters with fake-client tests.
+   - Add ablations only after those adapters exist.
+   - Register the LLM baselines in the experiment runner only after the adapter contracts are accepted.
+   - Keep `adapter_exists` / `smoke_tested` / `benchmark_evaluated` accurate in `evaluation/capabilities.py`; do not mark B1 smoke-tested or benchmark-evaluated from unit tests alone.
