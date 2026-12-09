@@ -371,7 +371,7 @@ def save_phase4_bundle(
         "repeated_benchmark_synthetic_10_lines": repeated_bench,
         "scale_benchmark": scale_bench,
         "seed_and_config_sensitivity": sensitivity,
-        "llm_telemetry_status": "blocked_pending_member3_llm_pipeline",
+        "llm_telemetry_status": "not_measured_offline",
     }
 
     scenario_manifest = {
@@ -407,7 +407,7 @@ def save_phase4_bundle(
             for row in scale_bench
             if row.get("status") == "completed"
         ],
-        "llm_telemetry_status": "blocked_pending_member3_llm_pipeline",
+        "llm_telemetry_status": perf_payload["llm_telemetry_status"],
     }
 
     (out_dir / "environment.json").write_text(_canonical_json(env_meta), encoding="utf-8")

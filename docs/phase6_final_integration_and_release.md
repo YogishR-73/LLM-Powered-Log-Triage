@@ -129,3 +129,112 @@
 | Unified LLM RCA & `src/timeline/` / `app/app.py` | Gated in `PENDING_RCA_BASELINES`; `timeline/` & `app.py` absent | **BLOCKED** |
 | Real RCAEval / LogHub benchmark evaluation | No real dataset bundled; license not verified locally | **BLOCKED** |
 | GitHub Actions remote CI run | Workflow configured for Python 3.12; not executed remotely here | **NOT RUN** |
+
+## 6. December 9, 2026 — Member 4 Offline Closeout
+
+Verified locally on `feature/member4-evaluation-system-pr` at base `235ef5b`, using Python 3.12.10. This section records the current integration and results.
+
+### Delivery status
+
+| Area | Current status |
+|---|---|
+| Evaluation protocol, schemas and metrics | Implemented. The [research protocol](research_protocol.md) separates ingestion, label-dependent clustering, RCA, evidence quality, and efficiency. Ranking metrics retain failures in the denominator. |
+| Deterministic RCA and clustering | All three RCA baselines executed. Four offline clustering configurations executed. External clustering scores and their three reference partitions require independent event labels. |
+| B1/B2/B3 and live smoke infrastructure | Implemented with injected dependencies and covered by fake-client integration tests. Both capability registries are empty. Real provider verification and LLM benchmarking are deferred. |
+| Ablations | Two heuristic removals and three pipeline changes executed against their references. The sentence-transformer variant requires local model weights. LLM component ablations remain pending implementation and evaluation. |
+| Robustness and efficiency | Existing synthetic scenario and performance bundles executed. Phase 4 now records provider telemetry as `not_measured_offline`. |
+| RCAEval and LogHub | Prepared multi-case RCAEval loading, split validation, bundle checksums and deterministic evaluation are implemented. The log runner supports raw LogHub data and optional line-aligned independent labels. No genuine datasets were found in the checkout or adjacent project data directories. |
+| Dashboard, reproducibility and release | The local dashboard rendered the new bundles. The checksummed runner configs, commands below, and current verification results support offline reproduction. The existing PR workflow covers the offline pytest suite. Remote CI was not exercised. |
+
+### Synthetic results
+
+All runs in this section use repository-authored synthetic data. The original RCA fixture is version `1.0.0` with four authored service labels. The original log fixture has ten project-format lines and no independent clustering labels. The derived RCA fixture preserves each case and label. It assigns `syn_inc_001` and `syn_inc_002` to train and `syn_inc_003` and `syn_inc_004` to test by fixed source order. All runs use seed 0.
+
+| Comparison | Cases per method | Top-1 | Recall@3 | MRR | Failed |
+|---|---:|---:|---:|---:|---:|
+| Original smoke fixture, first error and keyword/severity | 4 | 1.00 | 1.00 | 1.00 | 0 |
+| Derived test split, majority service, first error and keyword/severity | 2 | 1.00 | 1.00 | 1.00 | 0 |
+| Original smoke fixture, full heuristic, no keywords and no severity | 4 | 1.00 | 1.00 | 1.00 | 0 |
+
+The majority baseline had zero training counts for every held-out candidate. Candidate order broke both ties and placed the authored root cause first. The fixtures are too small and easy to distinguish the methods or isolate quality effects from either heuristic removal. A saved keyword/severity config reproduced the same RCA metrics.
+
+The raw-log run and each pipeline ablation parsed 10 events with zero parse failures. Template-text agglomerative clustering and raw-message agglomerative clustering each produced 8 clusters. DBSCAN produced 1 and k-means produced 4. Cluster counts describe output shape. Quality scores require independent labels.
+
+The robustness suite passed 15 of 15 scenarios with zero failures or errors. In five repeated 10-line performance samples, the first timed sample was 226.49 ms and the median of four subsequent samples was 4.63 ms. With five samples, the nearest-rank p95 equals the maximum, 226.49 ms. Separate traced-heap scale runs processed 10, 100 and 1,000 generated events in 14.77, 38.11 and 175.13 ms. These are local in-process measurements. Deterministic RCA recorded latency samples and null provider tokens and costs.
+
+Input SHA-256 values in the execution checkout:
+
+| Input | SHA-256 |
+|---|---|
+| `data/synthetic_rca_fixture.json` | `71168df25311fb02bc5c77a5b89107ed6b617f1f21d7adc858e4ab9871053b4a` |
+| `data/synthetic_review1_incident.log` | `63ef0eaf36e865afb11b4a50ae089774852cbd8ccfbd470f44d92aa044b02841` |
+| Derived `synthetic_rca_train_test.json` | `af49c42c0da3a2e9e8156d2b3f4c05b00278eaf1175f302e34022d960e9b763f` |
+
+### Reproduce offline
+
+From the repository root, use the existing environment or create a Python 3.12 virtual environment and install `requirements.txt`. Use a fresh output root for each execution. The saved configs provide method, split, seed, and input paths. This run used `outputs/member4_closeout_235ef5b`, which Git ignores.
+
+```powershell
+$py = '.\.venv312\Scripts\python.exe'
+$env:OPENAI_API_KEY = ''
+$env:PYTHON_DOTENV_DISABLED = '1'
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:HF_DATASETS_OFFLINE = '1'
+$env:OMP_NUM_THREADS = '1'
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:MKL_NUM_THREADS = '1'
+$root = "outputs/member4_closeout_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$env:MEMBER4_OUTPUT_ROOT = $root
+@'
+import json
+import os
+from pathlib import Path
+
+root = Path(os.environ["MEMBER4_OUTPUT_ROOT"])
+root.mkdir(parents=True)
+source = Path("data/synthetic_rca_fixture.json")
+fixture = json.loads(source.read_bytes())
+fixture["dataset_name"] += "-closeout-split"
+fixture["dataset_version"] = "1.0.0-closeout"
+fixture["source"] = "data/synthetic_rca_fixture.json, fixed positional split at 235ef5b"
+for index, case in enumerate(fixture["cases"]):
+    case["split"] = "train" if index < 2 else "test"
+(root / "synthetic_rca_train_test.json").write_text(
+    json.dumps(fixture, indent=2) + "\n", encoding="utf-8"
+)
+'@ | & $py -
+
+$fixture = 'data/synthetic_rca_fixture.json'
+$log = 'data/synthetic_review1_incident.log'
+foreach ($method in @('first_error_timestamp', 'keyword_severity')) {
+    & $py -m experiments.rca_experiment_runner --baseline $method --dataset $fixture --split smoke --seed 0 --out-root "$root/experiments" --experiment-id "smoke_$method"
+}
+& $py -m experiments.rca_experiment_runner --suite --dataset "$root/synthetic_rca_train_test.json" --split test --seed 0 --out-root "$root/experiments"
+& $py -m experiments.rca_experiment_runner --ablation-suite rca --dataset $fixture --split smoke --seed 0 --out-root "$root/experiments"
+foreach ($variant in @('pipeline_default', 'pipeline_ablate_raw_message', 'pipeline_ablate_dbscan', 'pipeline_ablate_kmeans')) {
+    & $py -m experiments.rca_experiment_runner --ablation $variant --dataset $log --seed 0 --out-root "$root/experiments"
+}
+& $py -m experiments.rca_experiment_runner --reproduce "$root/experiments/smoke_keyword_severity/config.json" --out-root "$root/experiments"
+& $py -m experiments.run_experiments --input $log --out "$root/review1_synthetic_pipeline" --dataset-name synthetic-review1-closeout --dataset-version 1.0 --dataset-source "repository-local:$log" --dataset-license 'Project-authored synthetic demonstration' --dataset-split smoke
+& $py -c "import os; from pathlib import Path; from evaluation.performance import save_phase4_bundle; save_phase4_bundle(out_root=Path(os.environ['MEMBER4_OUTPUT_ROOT']) / 'phase4', run_id='synthetic_robustness_perf', scale_sizes=(10, 100, 1000), repeats=5)"
+Get-ChildItem "$root/experiments", "$root/phase4" -Directory | ForEach-Object {
+    & $py -m experiments.rca_experiment_runner --verify $_.FullName
+}
+& $py -m experiments.verify_run_artifacts --run-dir "$root/review1_synthetic_pipeline"
+$env:TRIAGE_ARTIFACT_ROOT = $root
+& $py -m streamlit run app/dashboard.py
+```
+
+### Integrity and test evidence
+
+- All 15 generated bundles passed 131 checksum checks. The dashboard loaded all 15 bundles, including one robustness and one performance bundle, and Streamlit AppTest rendered without exceptions. It emitted existing layout deprecation notices.
+- The RCA verifier checks the manifest version, run kind, status, required artifact coverage, and agreement between both outer checksum maps and the inventory. It compares the verified summary status to the manifest. For a pipeline bundle, it also reconciles each artifact and digest in the verified nested run manifest with the outer pipeline inventory. A pipeline payload omitted from both outer checksum maps still fails verification when the nested manifest declares it. RCA-only bundles and standalone historical pipeline runs retain their existing format contracts.
+- Existing local samples also verified at 13/13 for the Review 1 raw pipeline and 7/7 each for both Phase 3 samples and the Phase 4 sample. Those counts describe this checkout with its local historical run logs.
+- Final verification rejected the original missing-`events.jsonl` reproduction with verifier exit 1. The focused runner, performance and dashboard tests exited 0 with 36 passed. Compilation of `evaluation experiments tests scripts app src` exited 0. Full pytest exited 0 with 789 passed, one HDFS sample skip and one existing sklearn convergence warning. `git diff --check` exited 0.
+
+### Deferred execution
+
+1. Obtain an approved RCAEval release and record its exact identity, terms, file hashes and sensitive-data review. Prepare the directory described in the [RCAEval guide](phase5_rcaeval_benchmark.md). Call `run_rcaeval_benchmark_experiment(dataset_dir, target_name=method, split="test", seed=42, out_root=...)` for each deterministic method. Verify each bundle and report denominators, failures, and grouped split metadata. For an approved LogHub release, use the log-runner command above with its actual input and provenance. Supply `--labels` and the correct column arguments only when independent labels and line alignment have been established.
+2. When provider access and a budget are available, authorize the model and encoder setup for the smoke fixture. Run `scripts/smoke_llm_provider.py` first as preflight for each adapter with the selected `--model`. Use B1 `--max-calls 2`, B2 `--with-encoder --max-calls 2`, and B3 `--with-encoder --dependency-edge checkout=database --dependency-edge gateway=auth --max-calls 4`. Review the plan, then add `--allow-live-api` to the authorized invocation. Review the resulting report, checksum verification, retry/accounting coverage and safety scan. Successful verified live evidence is required for a later smoke-capability change.
+3. For the labelled LLM evaluation, load the frozen RCAEval bundle with `load_rcaeval_benchmark_dir`, serialize the resulting fixture, and use `build_rcaeval_experiment_config` to retain its audit and split metadata. Invoke `run_rca_experiment` with that config and explicit `LLMAdapterInjection` for each method. Keep the same cases and candidate space, record provider/model/prompt, decoding and retrieval settings, report failure and cost coverage, and verify each output bundle. Benchmark-capability updates require that separate evaluation evidence. LLM component ablations still require explicit variant definitions before a controlled comparison.

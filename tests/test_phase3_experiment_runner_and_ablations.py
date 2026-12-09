@@ -1,6 +1,7 @@
 """Phase 3 unit tests: RCA experiment runner, manifests, ablations, verification, and reproduction."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -67,8 +68,10 @@ def test_single_baseline_run_writes_complete_artifacts_and_verifies(tmp_path: Pa
     assert len(pred_lines) == 4
 
     # Verify checksums
+    assert not (out_dir / "pipeline_outputs").exists()
     verification = verify_experiment_dir(out_dir)
     assert verification["ok"] is True
+    assert verification["errors"] == []
     assert verification["n_hash_failures"] == 0
     assert verification["n_hashes_checked"] >= 7
 
@@ -217,6 +220,50 @@ def test_verifier_detects_modified_and_missing_artifacts(tmp_path: Path) -> None
     assert any(c["artifact"] == "predictions.jsonl" and c["status"] == "missing" for c in res_miss["checks"])
 
 
+@pytest.mark.parametrize(
+    ("change", "expected_error"),
+    [
+        ("empty_manifest", "required artifacts missing"),
+        ("unlisted_prediction", "required artifacts missing"),
+        ("divergent_map", "differs from the manifest's payload checksum map"),
+        ("divergent_inventory", "output_artifacts differs"),
+        ("status_mismatch", "status differs from the manifest"),
+    ],
+)
+def test_verifier_rejects_inconsistent_manifests_without_hash_failures(
+    tmp_path: Path, change: str, expected_error: str
+) -> None:
+    config = ExperimentConfig(
+        experiment_name="verify_coverage",
+        run_kind="baseline",
+        target_name="first_error_timestamp",
+        dataset_path=str(SYNTHETIC_RCA_FIXTURE),
+    )
+    directory, manifest = run_rca_experiment(config, out_root=tmp_path)
+    checksums_path = directory / "checksums.json"
+    checksums = json.loads(checksums_path.read_bytes())
+    if change == "empty_manifest":
+        manifest["checksums"] = {}
+        manifest["output_artifacts"] = []
+    elif change == "divergent_inventory":
+        manifest["output_artifacts"].remove("predictions.jsonl")
+    elif change == "status_mismatch":
+        manifest["status"] = "failed"
+    else:
+        del checksums["predictions.jsonl"]
+        checksums_path.write_text(json.dumps(checksums), encoding="utf-8")
+        manifest["checksums"]["checksums.json"] = hashlib.sha256(checksums_path.read_bytes()).hexdigest()
+        if change == "unlisted_prediction":
+            del manifest["checksums"]["predictions.jsonl"]
+            manifest["output_artifacts"].remove("predictions.jsonl")
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    report = verify_experiment_dir(directory)
+    assert report["n_hash_failures"] == 0
+    assert report["ok"] is False
+    assert any(expected_error in error for error in report["errors"])
+
+
 # ---------------------------------------------------------------------------
 # Ablations & Reproduction
 # ---------------------------------------------------------------------------
@@ -270,7 +317,61 @@ def test_pipeline_clustering_ablations_execute_and_verify(tmp_path: Path) -> Non
         out_dir, manifest = run_pipeline_ablation(cfg, out_root=tmp_path, experiment_id=f"exp_{ab_id}")
         assert manifest["status"] == "completed"
         assert manifest["evaluation_summary"]["n_events"] == 10
-        assert verify_experiment_dir(out_dir)["ok"] is True
+        verification = verify_experiment_dir(out_dir)
+        assert verification["ok"] is True
+        assert verification["errors"] == []
+
+
+@pytest.mark.parametrize(
+    ("change", "artifact", "expected_error"),
+    [
+        ("missing_file", "events.jsonl", "pipeline artifact missing from outer manifest"),
+        ("missing_file", "templates.json", "pipeline artifact missing from outer manifest"),
+        ("digest_conflict", "events.jsonl", "pipeline artifact digest differs between manifests"),
+        ("nested_omission", "templates.json", "outer pipeline artifact missing from nested manifest"),
+        ("unsafe_path", "../summary.json", "unsafe pipeline run manifest artifact path"),
+    ],
+)
+def test_verifier_reconciles_nested_pipeline_artifact_inventory(
+    tmp_path: Path, change: str, artifact: str, expected_error: str
+) -> None:
+    config = ExperimentConfig(
+        experiment_name="verify_pipeline_inventory",
+        run_kind="ablation",
+        target_name="pipeline_default",
+        dataset_path=str(SYNTHETIC_LOG_FIXTURE),
+    )
+    directory, manifest = run_pipeline_ablation(config, out_root=tmp_path)
+    checksums_path = directory / "checksums.json"
+    nested_path = directory / "pipeline_outputs" / "run_manifest.json"
+    checksums = json.loads(checksums_path.read_bytes())
+    nested = json.loads(nested_path.read_bytes())
+    outer_name = f"pipeline_outputs/{artifact}"
+
+    if change == "missing_file":
+        assert artifact in nested["artifacts"]
+        (directory / outer_name).unlink()
+        del checksums[outer_name]
+        manifest["output_artifacts"].remove(outer_name)
+    else:
+        if change == "nested_omission":
+            del nested["artifacts"][artifact]
+        else:
+            nested["artifacts"][artifact] = "0" * 64
+        nested_path.write_text(json.dumps(nested), encoding="utf-8")
+        checksums["pipeline_outputs/run_manifest.json"] = hashlib.sha256(nested_path.read_bytes()).hexdigest()
+
+    checksums_path.write_text(json.dumps(checksums), encoding="utf-8")
+    manifest["checksums"] = {
+        **checksums,
+        "checksums.json": hashlib.sha256(checksums_path.read_bytes()).hexdigest(),
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    verification = verify_experiment_dir(directory)
+    assert verification["n_hash_failures"] == 0
+    assert verification["ok"] is False
+    assert any(expected_error in error and artifact in error for error in verification["errors"])
 
 
 def _write_split_fixture(

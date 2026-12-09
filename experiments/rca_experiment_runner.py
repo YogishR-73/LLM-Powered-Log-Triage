@@ -34,7 +34,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -67,6 +67,7 @@ from evaluation.schemas import (
     SplitName,
     save_evaluation_result,
 )
+from experiments.verify_run_artifacts import _read_manifest, _safe_artifact_path, _verify_hash_map
 from src.log_intelligence import (
     ClusteringConfig,
     EmbeddingConfig,
@@ -1171,13 +1172,55 @@ def run_pipeline_ablation(
     return out_dir, manifest
 
 
+def _pipeline_inventory_errors(root: Path, outer_checksums: Mapping[str, str]) -> list[str]:
+    """Reconcile the verified nested manifest with the outer pipeline inventory."""
+    pipeline_root = root / "pipeline_outputs"
+    try:
+        manifest_path = _safe_artifact_path(pipeline_root, "run_manifest.json")
+        nested_checksums = _read_manifest(manifest_path).get("artifacts")
+    except (OSError, ValueError) as exc:
+        return [f"invalid pipeline run manifest: {exc}"]
+    if not isinstance(nested_checksums, dict) or not nested_checksums:
+        return ["pipeline run manifest requires a nonempty artifacts map"]
+
+    expected: dict[str, str] = {}
+    errors: list[str] = []
+    for name, digest in sorted(nested_checksums.items()):
+        try:
+            _safe_artifact_path(pipeline_root, name)
+        except ValueError:
+            errors.append(f"unsafe pipeline run manifest artifact path: {name!r}")
+            continue
+        relative = PurePosixPath(name.replace("\\", "/")).as_posix()
+        outer_name = f"pipeline_outputs/{relative}"
+        if relative == "run_manifest.json" or outer_name in expected:
+            errors.append(f"invalid pipeline run manifest artifact entry: {name!r}")
+            continue
+        expected[outer_name] = digest
+
+    declared = {
+        name: digest for name, digest in outer_checksums.items()
+        if name.startswith("pipeline_outputs/") and name != "pipeline_outputs/run_manifest.json"
+    }
+    for name in sorted(expected.keys() - declared.keys()):
+        errors.append(f"pipeline artifact missing from outer manifest: {name}")
+    for name in sorted(declared.keys() - expected.keys()):
+        errors.append(f"outer pipeline artifact missing from nested manifest: {name}")
+    for name in sorted(expected.keys() & declared.keys()):
+        if expected[name] != declared[name]:
+            errors.append(f"pipeline artifact digest differs between manifests: {name}")
+    return errors
+
+
 def verify_experiment_dir(experiment_dir: str | Path) -> dict[str, Any]:
-    """Verify manifest.json, checksums.json, and all SHA-256 hashes in an experiment dir."""
+    """Verify artifact coverage, manifest consistency and SHA-256 hashes."""
     root = Path(experiment_dir).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"experiment directory does not exist: {root}")
     manifest_path = root / "manifest.json"
     checksums_path = root / "checksums.json"
+    if any(not path.resolve().is_relative_to(root) for path in (manifest_path, checksums_path)):
+        raise ValueError("manifest.json or checksums.json resolves outside the experiment directory")
     if not manifest_path.is_file():
         raise FileNotFoundError(f"manifest.json missing in {root}")
     if not checksums_path.is_file():
@@ -1192,26 +1235,53 @@ def verify_experiment_dir(experiment_dir: str | Path) -> dict[str, Any]:
     if not isinstance(manifest_checksums, dict):
         raise ValueError("manifest.json missing 'checksums' object")
 
-    checks: list[dict[str, Any]] = []
-    for rel_name, expected in sorted(manifest_checksums.items()):
-        candidate = (root / rel_name).resolve()
-        try:
-            candidate.relative_to(root)
-        except ValueError:
-            checks.append({"artifact": rel_name, "status": "unsafe_path"})
-            continue
-        if not candidate.is_file():
-            checks.append({"artifact": rel_name, "status": "missing"})
-            continue
-        actual = _sha256_file(candidate)
-        checks.append({
-            "artifact": rel_name,
-            "status": "ok" if actual == expected else "hash_mismatch",
-            "expected_sha256": expected,
-            "actual_sha256": actual,
-        })
+    errors: list[str] = []
+    if manifest.get("manifest_schema_version") != MANIFEST_SCHEMA_VERSION:
+        errors.append("unsupported manifest schema version")
+    run_kind = manifest.get("run_kind")
+    status = manifest.get("status")
+    required = {"checksums.json", "environment.json", "summary.json", "run.log"}
+    if run_kind == "robustness_and_performance":
+        required.update({"robustness_results.json", "performance_results.json", "scenario_manifest.json"})
+    elif run_kind in ("baseline", "ablation"):
+        required.add("config.json")
+        if status in ("completed", "partial_failure"):
+            method = manifest.get("baseline_or_ablation")
+            if isinstance(method, dict) and method.get("family") == "pipeline_clustering":
+                required.update({"pipeline_outputs/clusters.json", "pipeline_outputs/run_manifest.json"})
+            else:
+                required.update({"evaluation.json", "predictions.jsonl"})
+    else:
+        errors.append("unsupported experiment run kind")
+    if status not in ("completed", "partial_failure", "failed"):
+        errors.append("invalid experiment status")
+    unlisted = required.difference(manifest_checksums)
+    if unlisted:
+        errors.append("required artifacts missing from manifest: " + ", ".join(sorted(unlisted)))
+    if {"manifest.json", "checksums.json"}.intersection(checksums):
+        errors.append("checksums.json must only list payload artifacts")
+    if checksums != {name: digest for name, digest in manifest_checksums.items() if name != "checksums.json"}:
+        errors.append("checksums.json differs from the manifest's payload checksum map")
+    artifacts = manifest.get("output_artifacts")
+    if (
+        not isinstance(artifacts, list)
+        or any(not isinstance(name, str) for name in artifacts)
+        or sorted(artifacts) != sorted(manifest_checksums)
+    ):
+        errors.append("manifest output_artifacts differs from its checksum map")
 
+    checks = _verify_hash_map(root, manifest_checksums, "manifest.json")
     failures = [c for c in checks if c["status"] != "ok"]
+    if any(c["artifact"] == "pipeline_outputs/run_manifest.json" and c["status"] == "ok" for c in checks):
+        errors.extend(_pipeline_inventory_errors(root, manifest_checksums))
+    if any(c["artifact"] == "summary.json" and c["status"] == "ok" for c in checks):
+        try:
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            errors.append("summary.json is not valid JSON")
+        else:
+            if not isinstance(summary, dict) or summary.get("status") != status:
+                errors.append("summary.json status differs from the manifest")
     return {
         "experiment_id": manifest.get("experiment_id"),
         "status": manifest.get("status"),
@@ -1219,7 +1289,8 @@ def verify_experiment_dir(experiment_dir: str | Path) -> dict[str, Any]:
         "n_hashes_checked": len(checks),
         "n_hashes_ok": len(checks) - len(failures),
         "n_hash_failures": len(failures),
-        "ok": not failures,
+        "ok": not failures and not errors,
+        "errors": errors,
         "checks": checks,
     }
 

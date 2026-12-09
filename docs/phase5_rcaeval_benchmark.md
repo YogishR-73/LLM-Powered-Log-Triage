@@ -43,7 +43,7 @@ When a user legitimately obtains and prepares RCAEval cases (for example using `
 
 ## 5. Multi-case Baseline Execution & Reproduction
 
-Once a legitimate multi-case bundle is placed under `<dataset_dir>`, export an `RCADatasetFixture` JSON and run B1/B2/B3 via `experiments/rca_experiment_runner.py`:
+After obtaining a permitted multi-case bundle, run the deterministic baselines through `run_rcaeval_benchmark_experiment` for each of `majority_service`, `first_error_timestamp`, and `keyword_severity`. This entry point records the bundle checksum and split methodology. For an exported `RCADatasetFixture`, the deterministic CLI is:
 
 ```powershell
 .\.venv312\Scripts\python.exe -m experiments.rca_experiment_runner --suite --dataset <fixture.json> --split test --seed 42
@@ -54,4 +54,4 @@ Artifacts produced per run (`manifest.json`, `summary.json`, `evaluation.json`, 
 ## 6. Known Limitations
 
 1. **Real benchmark data not present locally:** Real RCAEval metrics cannot be reported until the user supplies a legitimately downloaded and license-verified RCAEval bundle.
-2. **LLM baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`):** Remain intentionally gated in `PENDING_RCA_BASELINES` outside the scope of Phase 5.
+2. **LLM baselines (`B1_direct_llm`, `B2_semantic_only_llm`, `B3_evidence_grounded_llm`):** Implemented through explicit dependency injection. Their offline tests use fake clients. See the [current release closeout](phase6_final_integration_and_release.md#6-december-9-2026--member-4-offline-closeout) for deferred provider verification and benchmark execution.

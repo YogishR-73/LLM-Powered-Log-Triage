@@ -89,7 +89,7 @@ def test_phase4_bundle_saves_verifies_and_detects_tampering(tmp_path: Path) -> N
         repeats=3,
     )
     assert manifest["status"] == "completed"
-    assert manifest["evaluation_summary"]["llm_telemetry_status"] == "blocked_pending_member3_llm_pipeline"
+    assert manifest["evaluation_summary"]["llm_telemetry_status"] == "not_measured_offline"
     for fname in (
         "robustness_results.json",
         "performance_results.json",

@@ -4,6 +4,7 @@ This file is the entry point for Member 4 — Evaluation & System.
 
 ## Documentation
 
+- [Member 4 offline closeout](phase6_final_integration_and_release.md#6-december-9-2026--member-4-offline-closeout) — current verification, synthetic results, reproduction commands, and deferred external evaluation.
 - [`research_protocol.md`](research_protocol.md) — research questions, hypotheses, baselines, metric definitions, experiment procedure, reporting rules, and references.
 - [`dataset_card.md`](dataset_card.md) — dataset suitability, label discipline, provenance checklist, and current dataset selection status.
 - [`architecture.md`](architecture.md) — pipeline diagram, service-evidence boundary, synthetic incident timeline, and artifact map.
@@ -45,4 +46,4 @@ python -m experiments.evaluate_evidence_package \
 
 ## Still required from the team
 
-Select and download the exact public dataset release, check its licence and sensitive-data profile, run it from the actual integrated branch, and record the outputs. RCA comparison remains future work until a prediction stage and incident-level root-cause labels are available. Run the dependency and static security scanners in a resolved environment; the current handoff does not claim these scans passed.
+Verify the terms and sensitive-data profile of the exact public releases before acquisition. Run deterministic RCA on a prepared, labelled RCAEval bundle and log-pipeline checks on the chosen LogHub sample. Real-provider smoke testing and a labelled LLM comparison require provider access and a recorded budget. Dependency and static scanner results remain outside the local evaluation record.
