@@ -9,9 +9,12 @@ evaluated fairly against the same label-free ``IncidentInput`` inputs and
 Member 3's integrated pipeline is implemented in ``src.pipeline.incident_runner``
 (``run_incident_pipeline``) and ``src.evaluation.blind_predictions``. The
 experimental LLM baselines (``B1_direct_llm``, ``B2_semantic_only_llm``,
-``B3_evidence_grounded_llm``) remain explicitly gated in ``PENDING_RCA_BASELINES``
-until their Member 4 evaluation adapters are implemented and wired into the
-experiment runner.
+``B3_evidence_grounded_llm``) are implemented in ``evaluation.b1_direct_llm``,
+``evaluation.b2_semantic_only_llm`` and ``evaluation.b3_evidence_grounded_llm``
+and are constructed by the experiment runner through explicit dependency
+injection (``experiments.rca_experiment_runner.LLM_RCA_BASELINES``). They are no
+longer pending; ``PENDING_RCA_BASELINES`` stays as the registry for any future
+adapter that is still unimplemented, and is currently empty.
 """
 from __future__ import annotations
 
@@ -320,49 +323,10 @@ class PendingRCABaselineSpec:
     required_modules: tuple[str, ...]
 
 
-PENDING_RCA_BASELINES: dict[str, PendingRCABaselineSpec] = {
-    "B1_direct_llm": PendingRCABaselineSpec(
-        baseline_id="B1_direct_llm",
-        display_name="Baseline B1 — Direct LLM",
-        description="Raw/preprocessed incident logs passed directly to an LLM for ranked RCA.",
-        status="pending_adapter",
-        required_modules=(
-            "src/llm/client.py",
-            "src/llm/hypothesis_generation.py",
-            "src/llm/schemas.py",
-            "src/pipeline/incident_runner.py",
-        ),
-    ),
-    "B2_semantic_only_llm": PendingRCABaselineSpec(
-        baseline_id="B2_semantic_only_llm",
-        display_name="Baseline B2 — Semantic-Only LLM",
-        description="Structured events and semantic clusters without temporal/dependency graph evidence.",
-        status="pending_adapter",
-        required_modules=(
-            "src/llm/client.py",
-            "src/llm/hypothesis_generation.py",
-            "src/llm/schemas.py",
-            "src/retrieval/event_retriever.py",
-            "src/pipeline/incident_runner.py",
-        ),
-    ),
-    "B3_evidence_grounded_llm": PendingRCABaselineSpec(
-        baseline_id="B3_evidence_grounded_llm",
-        display_name="Baseline B3 — Evidence-Grounded LLM",
-        description="Full evidence package + LLM hypothesis generation + verification + RCA ranking.",
-        status="pending_adapter",
-        required_modules=(
-            "src/llm/client.py",
-            "src/llm/hypothesis_generation.py",
-            "src/llm/schemas.py",
-            "src/retrieval/event_retriever.py",
-            "src/retrieval/dependency_expansion.py",
-            "src/verification/evidence_verifier.py",
-            "src/rca/ranking.py",
-            "src/pipeline/incident_runner.py",
-        ),
-    ),
-}
+# Currently empty: every Member 4 LLM adapter (B1, B2, B3) is implemented and is
+# constructed by the runner's injection path. Entries here would mean an adapter
+# is still unimplemented and must stay unrunnable.
+PENDING_RCA_BASELINES: dict[str, PendingRCABaselineSpec] = {}
 
 
 def build_pending_rca_baseline(baseline_id: str) -> Any:

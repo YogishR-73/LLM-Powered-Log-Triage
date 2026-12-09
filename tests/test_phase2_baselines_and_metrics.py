@@ -374,15 +374,14 @@ def test_deterministic_rca_baselines_on_synthetic_fixture() -> None:
 
 
 def test_pending_llm_baselines_are_explicitly_blocked() -> None:
-    assert set(PENDING_RCA_BASELINES) == {
-        "B1_direct_llm",
-        "B2_semantic_only_llm",
-        "B3_evidence_grounded_llm",
-    }
-    for baseline_id in PENDING_RCA_BASELINES:
-        assert PENDING_RCA_BASELINES[baseline_id].status == "pending_adapter"
-        with pytest.raises(NotImplementedError, match="Member 4 adapter is pending implementation"):
+    # The three B* adapters are implemented and wired through the runner's explicit
+    # injection path, so nothing remains pending; unknown ids are still refused.
+    assert PENDING_RCA_BASELINES == {}
+    for baseline_id in ("B1_direct_llm", "B2_semantic_only_llm", "B3_evidence_grounded_llm"):
+        with pytest.raises(ValueError, match="unknown pending baseline"):
             build_pending_rca_baseline(baseline_id)
+    with pytest.raises(ValueError, match="unknown pending baseline"):
+        build_pending_rca_baseline("nonexistent_llm_baseline")
 
 
 def test_b2_first_error_timestamp_handles_out_of_order_mixed_iso_and_malformed_logs() -> None:

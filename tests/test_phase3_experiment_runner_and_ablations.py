@@ -142,14 +142,21 @@ def test_partial_failure_adapter_records_partial_failure_status(tmp_path: Path) 
 
 
 def test_blocked_llm_baseline_and_unsupported_baseline_rejected(tmp_path: Path) -> None:
+    # B1 is implemented but needs an injected client; without injection the run must
+    # fail explicitly instead of substituting another adapter.
     blocked_cfg = ExperimentConfig(
         experiment_name="blocked",
         run_kind="baseline",
         target_name="B1_direct_llm",
         dataset_path=str(SYNTHETIC_RCA_FIXTURE),
     )
-    with pytest.raises(NotImplementedError, match="Member 4 adapter is pending implementation"):
-        run_rca_experiment(blocked_cfg, out_root=tmp_path)
+    out_dir, blocked_manifest = run_rca_experiment(
+        blocked_cfg, out_root=tmp_path, experiment_id="exp_no_injection"
+    )
+    assert blocked_manifest["status"] == "failed"
+    assert blocked_manifest["error"]["type"] == "LLMAdapterConfigurationError"
+    assert "requires explicit dependency injection" in blocked_manifest["error"]["message"]
+    assert not (out_dir / "predictions.jsonl").exists()
 
     bad_cfg = ExperimentConfig(
         experiment_name="unknown",
@@ -162,17 +169,25 @@ def test_blocked_llm_baseline_and_unsupported_baseline_rejected(tmp_path: Path) 
     assert bad_manifest["error"]["type"] == "ValueError"
 
 
-def test_cli_blocks_llm_baseline_with_exit_code_2(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        runner_main([
-            "--baseline",
-            "B1_direct_llm",
-            "--dataset",
-            str(SYNTHETIC_RCA_FIXTURE),
-            "--out-root",
-            str(tmp_path),
-        ])
-    assert exc_info.value.code == 2
+def test_cli_blocks_llm_baseline_without_injection(tmp_path: Path) -> None:
+    # The CLI has no injection transport, so an LLM baseline records a failed run
+    # rather than silently borrowing a deterministic baseline.
+    exit_code = runner_main([
+        "--baseline",
+        "B1_direct_llm",
+        "--dataset",
+        str(SYNTHETIC_RCA_FIXTURE),
+        "--out-root",
+        str(tmp_path),
+        "--experiment-id",
+        "exp_cli_no_injection",
+    ])
+    assert exit_code == 1
+    manifest = json.loads(
+        (tmp_path / "exp_cli_no_injection" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["status"] == "failed"
+    assert manifest["error"]["type"] == "LLMAdapterConfigurationError"
 
 
 # ---------------------------------------------------------------------------

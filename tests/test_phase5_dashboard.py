@@ -115,11 +115,15 @@ def test_real_repo_artifacts_discovery_provenance_and_llm_status() -> None:
 
     llm = inspect_llm_availability(REPO_ROOT)
     assert llm.core_components_exist is True
-    assert llm.adapters_implemented is False
-    assert llm.llm_available is False
+    assert llm.adapters_implemented is True
+    assert llm.llm_available is True
     assert llm.missing_modules == []
-    assert all(b["status"] == "pending_adapter" for b in llm.blocked_baselines)
-    assert all(b["core_components_exist"] is True and b["adapter_exists"] is False for b in llm.blocked_baselines)
+    assert all(b["status"] == "adapter_untested" for b in llm.blocked_baselines)
+    assert all(b["core_components_exist"] is True and b["adapter_exists"] is True for b in llm.blocked_baselines)
+    assert all(
+        b["smoke_tested"] is False and b["benchmark_evaluated"] is False
+        for b in llm.blocked_baselines
+    )
 
 
 def test_streamlit_dashboard_app_renders_empty_and_real_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

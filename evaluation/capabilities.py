@@ -209,9 +209,18 @@ LLM_CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     ),
 )
 
-# Registry of Member 4 LLM adapters that are actually implemented and wired.
-# Updated incrementally as Tasks 2 and 3 are completed.
-IMPLEMENTED_LLM_ADAPTERS: frozenset[str] = frozenset()
+# Registry of Member 4 LLM adapters that are actually implemented and reachable
+# through the experiment runner's explicit dependency-injection path. Adapter
+# existence is the weakest claim: it says nothing about smoke or benchmark status.
+IMPLEMENTED_LLM_ADAPTERS: frozenset[str] = frozenset(
+    {
+        "B1_direct_llm",
+        "B2_semantic_only_llm",
+        "B3_evidence_grounded_llm",
+    }
+)
+# Intentionally empty: no adapter has been smoke-tested or benchmark-evaluated.
+# Only offline fake-client tests exist, which is not smoke-test evidence.
 SMOKE_TESTED_LLM_ADAPTERS: frozenset[str] = frozenset()
 BENCHMARK_EVALUATED_LLM_ADAPTERS: frozenset[str] = frozenset()
 

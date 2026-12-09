@@ -124,14 +124,40 @@ def _classify_prediction_exception(exc: Exception) -> PredictionStatus:
     return "error"
 
 
+# Bounded, provider-free failure text for LLM adapter runs. Provider exception text
+# is never persisted for these runs: a provider error can echo request URLs, headers
+# or credentials. The prediction status and error class name still classify the
+# failure for metrics and dashboards.
+_LLM_ERROR_MESSAGES: dict[str, str] = {
+    "timeout": "LLM adapter call timed out; provider error details are withheld.",
+    "invalid_output": (
+        "LLM adapter returned invalid structured output; provider error details are withheld."
+    ),
+    "error": "LLM adapter call failed; provider error details are withheld.",
+}
+_DEFAULT_LLM_ERROR_MESSAGE = _LLM_ERROR_MESSAGES["error"]
+
+
+def _safe_llm_error_message(status: str | None) -> str:
+    """Return bounded, provider-free failure text for an LLM adapter prediction."""
+    return _LLM_ERROR_MESSAGES.get(status or "", _DEFAULT_LLM_ERROR_MESSAGE)
+
+
 def evaluate_fixture_with_adapter(
     fixture: RCADatasetFixture,
     adapter: TriageAdapter,
     *,
     run_id: str,
     dataset_sha256: str | None = None,
+    redact_error_messages: bool = False,
 ) -> EvaluationResult:
-    """Run an adapter over all cases in a validated fixture with per-case isolation."""
+    """Run an adapter over all cases in a validated fixture with per-case isolation.
+
+    ``redact_error_messages=True`` is used for LLM adapter runs. Only the status and
+    the exception class name are kept; exception text is replaced with a fixed
+    failure-category message, because provider errors can echo secrets. Deterministic
+    runs keep the sanitized message for debugging, exactly as before.
+    """
     predictions: list[IncidentPrediction] = []
     ground_truths: list[GroundTruth] = []
     latencies: list[float] = []
@@ -148,15 +174,20 @@ def evaluate_fixture_with_adapter(
             raise
         except Exception as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            failure_status = _classify_prediction_exception(exc)
             pred = IncidentPrediction(
                 case_id=case.case_id,
-                status=_classify_prediction_exception(exc),
+                status=failure_status,
                 ranked_services=[],
                 cited_event_ids=[],
                 explanation=None,
                 latency_ms=round(elapsed_ms, 4),
                 error_type=type(exc).__name__,
-                error_message=_sanitize_error_message(exc),
+                error_message=(
+                    _safe_llm_error_message(failure_status)
+                    if redact_error_messages
+                    else _sanitize_error_message(exc)
+                ),
             )
         else:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -184,6 +215,11 @@ def evaluate_fixture_with_adapter(
                         f"Adapter returned prediction for case_id={pred.case_id!r}, "
                         f"expected {case.case_id!r}."
                     ),
+                )
+            elif redact_error_messages and pred.error_message is not None:
+                # An adapter may copy provider text into its own prediction record.
+                pred = pred.model_copy(
+                    update={"error_message": _safe_llm_error_message(pred.status)}
                 )
 
         predictions.append(pred)

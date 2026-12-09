@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from evaluation.baselines import PENDING_RCA_BASELINES
+from evaluation.baselines import PENDING_RCA_BASELINES, build_pending_rca_baseline
 from evaluation.capabilities import (
     CORE_API_SPECS,
     inspect_capabilities,
@@ -36,8 +36,8 @@ def test_core_apis_verified_against_public_symbols() -> None:
 def test_capabilities_distinguish_core_vs_adapter_smoke_and_benchmark() -> None:
     report = inspect_capabilities(REPO_ROOT)
     assert report.core_components_exist is True
-    assert report.adapters_implemented is False
-    assert report.llm_available is False
+    assert report.adapters_implemented is True
+    assert report.llm_available is True
     assert report.missing_components == ()
 
     by_id = {cap.capability_id: cap for cap in report.capabilities}
@@ -50,12 +50,22 @@ def test_capabilities_distinguish_core_vs_adapter_smoke_and_benchmark() -> None:
         "llm_ablate_no_dependency",
         "llm_ablate_no_verification",
     }
-    for cap in by_id.values():
+    implemented_baselines = {
+        "B1_direct_llm",
+        "B2_semantic_only_llm",
+        "B3_evidence_grounded_llm",
+    }
+    for capability_id, cap in by_id.items():
         assert cap.core_components_exist is True
-        assert cap.adapter_exists is False
+        # Existence is the only claim made: no adapter is smoke-tested or benchmarked.
         assert cap.smoke_tested is False
         assert cap.benchmark_evaluated is False
-        assert cap.status == "pending_adapter"
+        if capability_id in implemented_baselines:
+            assert cap.adapter_exists is True
+            assert cap.status == "adapter_untested"
+        else:
+            assert cap.adapter_exists is False
+            assert cap.status == "pending_adapter"
 
 
 def test_capability_state_transitions_and_missing_core_blocking(tmp_path: Path) -> None:
@@ -87,8 +97,8 @@ def test_capability_state_transitions_and_missing_core_blocking(tmp_path: Path) 
 def test_dashboard_llm_availability_uses_capability_checks() -> None:
     info = inspect_llm_availability(REPO_ROOT)
     assert info.core_components_exist is True
-    assert info.adapters_implemented is False
-    assert info.llm_available is False
+    assert info.adapters_implemented is True
+    assert info.llm_available is True
     assert info.missing_modules == []
     assert len(info.blocked_baselines) == 3
     assert len(info.capabilities) == 7
@@ -109,10 +119,12 @@ def test_no_obsolete_member3_paths_in_member4_modules() -> None:
 
 
 def test_pending_baselines_and_ablations_point_to_real_modules() -> None:
-    for spec in PENDING_RCA_BASELINES.values():
-        assert spec.status == "pending_adapter"
-        for rel in spec.required_modules:
-            assert (REPO_ROOT / rel).is_file(), f"Missing module {rel} in {spec.baseline_id}"
+    # B1, B2 and B3 are implemented and constructed via dependency injection, so no
+    # adapter remains pending; unknown ids are still refused explicitly.
+    assert PENDING_RCA_BASELINES == {}
+    for former_id in ("B1_direct_llm", "B2_semantic_only_llm", "B3_evidence_grounded_llm"):
+        with pytest.raises(ValueError, match="unknown pending baseline"):
+            build_pending_rca_baseline(former_id)
 
     assert set(PENDING_ABLATIONS) == {
         "llm_ablate_no_semantic",

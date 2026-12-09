@@ -10,8 +10,11 @@ This module complements ``experiments/run_experiments.py`` (which wraps the raw-
   - Log-pipeline clustering ablations (``pipeline_default``,
     ``pipeline_ablate_raw_message``, ``pipeline_ablate_dbscan``,
     ``pipeline_ablate_kmeans``, ``pipeline_ablate_sentence_transformer``).
-- Explicit rejection of blocked LLM baselines (``B1_direct_llm``,
-  ``B2_semantic_only_llm``, ``B3_evidence_grounded_llm``) and pending LLM ablations.
+- LLM adapters (``B1_direct_llm``, ``B2_semantic_only_llm``,
+  ``B3_evidence_grounded_llm``) constructed only from explicitly injected
+  dependencies (``LLMAdapterInjection``); no provider client, encoder download or
+  dependency graph is created automatically.
+- Explicit rejection of pending LLM ablations.
 - Isolated per-run directories (``artifacts/experiments/<experiment_id>/``) with
   ``config.json``, ``manifest.json``, ``predictions.jsonl``, ``evaluation.json``,
   ``summary.json``, ``environment.json``, ``checksums.json``, and ``run.log``.
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -32,7 +36,7 @@ from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -83,6 +87,164 @@ SUPPORTED_CLUSTERING_BASELINES: dict[str, str] = {
     "single_cluster": "Assign all events to a single cluster (via src.log_intelligence.evaluate_events).",
     "shuffled_assignments": "Deterministic seed-controlled shuffled cluster baseline.",
 }
+
+# LLM adapters are deliberately kept out of SUPPORTED_RCA_BASELINES so the CLI and
+# ``--suite`` stay deterministic-only. They are reachable only when the caller
+# supplies already-constructed dependencies through ``llm_injection``.
+LLM_RCA_BASELINES: dict[str, str] = {
+    "B1_direct_llm": (
+        "Direct LLM service ranking; requires an injected LLMClient."
+    ),
+    "B2_semantic_only_llm": (
+        "Semantic-retrieval LLM ranking; requires an injected LLMClient and a "
+        "semantic encoder or retriever factory."
+    ),
+    "B3_evidence_grounded_llm": (
+        "Evidence-grounded LLM RCA; requires an injected LLMClient. The semantic "
+        "encoder and dependency edges are optional evidence inputs."
+    ),
+}
+
+
+class LLMAdapterConfigurationError(ValueError):
+    """Injected dependencies for an LLM adapter are missing or invalid.
+
+    Messages are assembled from static text, capability ids and exception type
+    names only, so a client or encoder implementation cannot copy credentials into
+    manifests, logs or artifacts. Exception class alone is never trusted when the
+    message is persisted: see ``_RUNNER_CONFIGURATION_MESSAGES``.
+    """
+
+
+def _missing_injection_message(target_name: str) -> str:
+    return (
+        f"{target_name} requires explicit dependency injection: pass "
+        "llm_injection=LLMAdapterInjection(llm_client=...) with an already-constructed "
+        "LLMClient. No provider client is created automatically."
+    )
+
+
+def _missing_client_message(target_name: str) -> str:
+    return (
+        f"{target_name} requires llm_injection.llm_client with a callable complete(); "
+        "no provider client is created automatically."
+    )
+
+
+_B2_MISSING_RETRIEVAL_MESSAGE = (
+    "B2_semantic_only_llm requires llm_injection.semantic_encoder or "
+    "llm_injection.retriever_factory: lexical-only retrieval is not the "
+    "semantic-only baseline, and no embedding model is downloaded automatically."
+)
+_INJECTION_CONFLICT_MESSAGE = "supply either adapter_override or llm_injection, not both"
+
+
+def _injection_target_mismatch_message() -> str:
+    return (
+        "llm_injection is only supported for LLM adapter targets: "
+        + ", ".join(sorted(LLM_RCA_BASELINES))
+    )
+
+
+def _runner_authored_configuration_messages() -> frozenset[str]:
+    """Every exact static message this runner writes for a configuration error.
+
+    The set is built from the same helpers the raise sites use, so a message can
+    only pass the allowlist when the runner itself authored it. An injected client
+    that raises ``LLMAdapterConfigurationError`` with its own text (or with one of
+    these harmless strings) is either withheld or reveals nothing new.
+    """
+    messages = {
+        _B2_MISSING_RETRIEVAL_MESSAGE,
+        _INJECTION_CONFLICT_MESSAGE,
+        _injection_target_mismatch_message(),
+    }
+    for target_name in LLM_RCA_BASELINES:
+        messages.add(_missing_injection_message(target_name))
+        messages.add(_missing_client_message(target_name))
+    return frozenset(messages)
+
+
+_RUNNER_CONFIGURATION_MESSAGES = _runner_authored_configuration_messages()
+
+
+@dataclass(frozen=True)
+class LLMAdapterInjection:
+    """Explicitly injected dependencies for Member 4 LLM adapters.
+
+    Instances are used only to construct an adapter. The objects they hold are
+    never serialized; only class/encoder names, scalar switches and static
+    ``dependency_edges`` are recorded in experiment metadata.
+    """
+
+    llm_client: Any
+    semantic_encoder: Any | None = None
+    retriever_factory: Callable[[tuple[Any, ...]], Any] | None = None
+    dependency_edges: tuple[tuple[str, str], ...] = ()
+    dependency_direction: Literal["providers", "consumers", "both"] = "providers"
+    max_dependency_hops: int = 1
+    lexical_weight: float = 1.0
+    semantic_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.dependency_direction not in {"providers", "consumers", "both"}:
+            raise LLMAdapterConfigurationError(
+                "dependency_direction must be providers, consumers, or both"
+            )
+        if (
+            isinstance(self.max_dependency_hops, bool)
+            or not isinstance(self.max_dependency_hops, int)
+            or self.max_dependency_hops < 1
+        ):
+            raise LLMAdapterConfigurationError(
+                "max_dependency_hops must be a positive integer"
+            )
+        for name, value in (
+            ("lexical_weight", self.lexical_weight),
+            ("semantic_weight", self.semantic_weight),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) < 0.0
+            ):
+                raise LLMAdapterConfigurationError(
+                    f"{name} must be a finite non-negative number"
+                )
+        if self.semantic_encoder is not None and not (
+            callable(getattr(self.semantic_encoder, "encode", None))
+            or callable(self.semantic_encoder)
+        ):
+            raise LLMAdapterConfigurationError(
+                "semantic_encoder must expose encode(texts) or be callable"
+            )
+        if self.retriever_factory is not None and not callable(self.retriever_factory):
+            raise LLMAdapterConfigurationError("retriever_factory must be callable")
+
+        edges: list[tuple[str, str]] = []
+        for index, edge in enumerate(self.dependency_edges):
+            if (
+                not isinstance(edge, (tuple, list))
+                or len(edge) != 2
+                or not all(isinstance(item, str) and item.strip() == item and item for item in edge)
+            ):
+                raise LLMAdapterConfigurationError(
+                    f"dependency_edges[{index}] must be a (consumer, provider) pair of non-blank names"
+                )
+            consumer, provider = edge
+            if consumer == provider:
+                raise LLMAdapterConfigurationError(
+                    f"dependency_edges[{index}] cannot be a self-dependency"
+                )
+            if (consumer, provider) in edges:
+                raise LLMAdapterConfigurationError(
+                    f"dependency_edges[{index}] duplicates ({consumer!r}, {provider!r})"
+                )
+            edges.append((consumer, provider))
+        # Normalize to an immutable tuple so the injected configuration cannot be
+        # mutated after metadata has been recorded.
+        object.__setattr__(self, "dependency_edges", tuple(edges))
 
 
 @dataclass(frozen=True)
@@ -279,11 +441,213 @@ def generate_experiment_id(prefix: str) -> str:
     return f"{safe_prefix}_{stamp}_{suffix}"
 
 
+IDENTIFIER_LABEL_MAX_LEN = 64
+_ENCODER_LABEL_EXTRA_CHARS = frozenset("._-")
+_ENCODER_LABEL_UNSAFE_MARKERS = (
+    "://",
+    "@",
+    "api_key",
+    "apikey",
+    "api-key",
+    "authorization",
+    "bearer",
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "sk-",
+    "hf_",
+)
+
+
+def _safe_getattr(obj: Any, attribute: str) -> Any:
+    """Read an attribute without letting a hostile property raise into artifacts."""
+    try:
+        return getattr(obj, attribute, None)
+    except Exception:
+        return None
+
+
+def _bounded_identifier_label(value: Any, *, max_len: int = IDENTIFIER_LABEL_MAX_LEN) -> str | None:
+    """Return a bounded allowlisted identifier, or ``None`` when the value is unsafe.
+
+    Only a short ASCII ``[A-Za-z0-9._-]`` token that starts with an alphanumeric
+    character is kept. Whitespace, paths, URL fragments, ``user:pass@host``
+    credentials, query strings and secret-looking markers are dropped instead of
+    truncated, because a truncated secret is still a secret.
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > max_len:
+        return None
+    if not (candidate[0].isascii() and candidate[0].isalnum()):
+        return None
+    if not all(ch.isascii() and (ch.isalnum() or ch in _ENCODER_LABEL_EXTRA_CHARS) for ch in candidate):
+        return None
+    lowered = candidate.lower()
+    if any(marker in lowered for marker in _ENCODER_LABEL_UNSAFE_MARKERS):
+        return None
+    return candidate
+
+
+def _encoder_label(encoder: Any | None) -> str | None:
+    """Return a bounded, allowlisted identifier for an injected encoder, if any."""
+    if encoder is None:
+        return None
+    for attribute in ("model_name", "name", "__name__"):
+        value = _safe_getattr(encoder, attribute)
+        if isinstance(value, str) and value.strip():
+            # One declared label only: if it is unsafe, omit it rather than fall
+            # through to another provider-supplied string.
+            return _bounded_identifier_label(value)
+    try:
+        class_name = type(encoder).__name__
+    except Exception:
+        return None
+    return _bounded_identifier_label(class_name)
+
+
+def _safe_injection_metadata(injection: LLMAdapterInjection) -> dict[str, Any]:
+    """Describe injected dependencies without persisting the objects themselves."""
+    return {
+        "llm_client_class": type(injection.llm_client).__name__,
+        "semantic_retrieval_configured": injection.semantic_encoder is not None,
+        "semantic_encoder_name": _encoder_label(injection.semantic_encoder),
+        "retriever_factory_configured": injection.retriever_factory is not None,
+        "dependency_edges_supplied": bool(injection.dependency_edges),
+        "dependency_edges": [list(edge) for edge in injection.dependency_edges],
+        "dependency_direction": injection.dependency_direction,
+        "max_dependency_hops": injection.max_dependency_hops,
+        "lexical_weight": injection.lexical_weight,
+        "semantic_weight": injection.semantic_weight,
+        # The runner never constructs a provider client or downloads a model.
+        "runner_created_provider": False,
+        "runner_downloaded_model": False,
+    }
+
+
+# Both keys hold provider- or model-supplied strings: the encoder label from the
+# retrieval component and the model label echoed by the provider completion.
+_PROVIDER_LABEL_KEYS = frozenset({"semantic_encoder_name", "model"})
+
+
+def _scrub_provider_identifiers(payload: Any) -> Any:
+    """Replace unsafe provider-supplied labels inside adapter payloads.
+
+    LLM adapters record the encoder label in ``raw_output["retrieval"]`` and the
+    provider's own model label in ``raw_output["model"]``. Both are provider
+    strings, so both are re-validated against the same conservative allowlist at the
+    artifact boundary before ``predictions.jsonl`` and ``evaluation.json`` are
+    written. Adapter source and schemas are unchanged; an unsafe value is set to
+    ``None``, never truncated.
+    """
+    if isinstance(payload, dict):
+        scrubbed: dict[Any, Any] = {}
+        for key, value in payload.items():
+            if key in _PROVIDER_LABEL_KEYS and isinstance(value, str):
+                scrubbed[key] = _bounded_identifier_label(value)
+            else:
+                scrubbed[key] = _scrub_provider_identifiers(value)
+        return scrubbed
+    if isinstance(payload, list):
+        return [_scrub_provider_identifiers(item) for item in payload]
+    return payload
+
+
+_LLM_RUN_FAILURE_MESSAGE = "LLM experiment run failed ({error_type}); error details are withheld."
+
+
+def _safe_run_error_info(exc: Exception, *, redact: bool) -> dict[str, Any]:
+    """Build the persisted error record; LLM adapter runs never keep exception text.
+
+    ``isinstance(exc, LLMAdapterConfigurationError)`` is not proof that this runner
+    wrote the message: an injected client can raise that same class with any text.
+    For an LLM run the message survives only when it matches, exactly, one of the
+    runner's own static configuration messages (``_RUNNER_CONFIGURATION_MESSAGES``),
+    so actionable setup errors stay readable and everything else is replaced by the
+    generic message. Deterministic runs are unchanged.
+    """
+    error_type = type(exc).__name__
+    if not redact:
+        return {"type": error_type, "message": str(exc)}
+    try:
+        raw_message = str(exc)
+    except Exception:
+        raw_message = ""
+    if (
+        isinstance(exc, LLMAdapterConfigurationError)
+        and raw_message in _RUNNER_CONFIGURATION_MESSAGES
+    ):
+        return {"type": error_type, "message": raw_message}
+    return {
+        "type": error_type,
+        "message": _LLM_RUN_FAILURE_MESSAGE.format(error_type=error_type),
+    }
+
+
+def _build_llm_adapter(
+    target_name: str,
+    injection: LLMAdapterInjection | None,
+) -> TriageAdapter:
+    """Construct an LLM adapter strictly from explicitly injected dependencies."""
+    if injection is None:
+        raise LLMAdapterConfigurationError(_missing_injection_message(target_name))
+    client = injection.llm_client
+    if not callable(getattr(client, "complete", None)):
+        raise LLMAdapterConfigurationError(_missing_client_message(target_name))
+    if target_name == "B2_semantic_only_llm" and (
+        injection.semantic_encoder is None and injection.retriever_factory is None
+    ):
+        raise LLMAdapterConfigurationError(_B2_MISSING_RETRIEVAL_MESSAGE)
+
+    try:
+        if target_name == "B1_direct_llm":
+            from evaluation.b1_direct_llm import DirectLLMBaseline
+
+            return DirectLLMBaseline(client)
+        if target_name == "B2_semantic_only_llm":
+            from evaluation.b2_semantic_only_llm import SemanticOnlyLLMBaseline
+
+            return SemanticOnlyLLMBaseline(
+                client,
+                semantic_encoder=injection.semantic_encoder,
+                retriever_factory=injection.retriever_factory,
+            )
+        if target_name == "B3_evidence_grounded_llm":
+            from evaluation.b3_evidence_grounded_llm import EvidenceGroundedLLMBaseline
+
+            return EvidenceGroundedLLMBaseline(
+                client,
+                dependency_edges=injection.dependency_edges,
+                semantic_encoder=injection.semantic_encoder,
+                dependency_direction=injection.dependency_direction,
+                max_dependency_hops=injection.max_dependency_hops,
+                lexical_weight=injection.lexical_weight,
+                semantic_weight=injection.semantic_weight,
+            )
+    except (NotImplementedError, MemoryError):
+        raise
+    except LLMAdapterConfigurationError:
+        raise
+    except Exception as exc:
+        # Type name only: an injected implementation's message may contain secrets.
+        raise LLMAdapterConfigurationError(
+            f"{target_name} could not be constructed from the injected dependencies "
+            f"({type(exc).__name__})."
+        ) from exc
+
+    raise LLMAdapterConfigurationError(f"unsupported LLM adapter: {target_name!r}")
+
+
 def _build_rca_adapter(
     target_name: str,
     *,
     train_cases: list[GroundTruth | IncidentCase] | None = None,
+    injection: LLMAdapterInjection | None = None,
 ) -> TriageAdapter:
+    if target_name in LLM_RCA_BASELINES:
+        return _build_llm_adapter(target_name, injection)
     if target_name in PENDING_RCA_BASELINES:
         build_pending_rca_baseline(target_name)
     if target_name == "majority_service":
@@ -369,12 +733,23 @@ def run_rca_experiment(
     out_root: str | Path = Path("artifacts") / "experiments",
     experiment_id: str | None = None,
     adapter_override: TriageAdapter | None = None,
+    llm_injection: LLMAdapterInjection | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Execute one RCA baseline or RCA heuristic ablation in an isolated directory."""
+    """Execute one RCA baseline or RCA heuristic ablation in an isolated directory.
+
+    ``llm_injection`` is required for the LLM adapter targets in
+    ``LLM_RCA_BASELINES`` and is rejected for every other target. Injected objects
+    never reach artifacts; only class names, scalar switches and static dependency
+    edges are recorded.
+    """
     if config.target_name in PENDING_RCA_BASELINES:
         build_pending_rca_baseline(config.target_name)
     if config.target_name in PENDING_ABLATIONS:
         raise NotImplementedError(f"{config.target_name} is blocked: {PENDING_ABLATIONS[config.target_name]}")
+
+    # LLM adapter runs never persist provider exception text or arbitrary encoder
+    # strings: a provider error can echo request URLs, headers or credentials.
+    redacts_error_text = config.target_name in LLM_RCA_BASELINES or llm_injection is not None
 
     repo_root = Path(__file__).resolve().parents[1]
     exp_id = experiment_id or generate_experiment_id(f"{config.run_kind}_{config.target_name}")
@@ -409,6 +784,11 @@ def run_rca_experiment(
         }
 
     try:
+        if llm_injection is not None and adapter_override is not None:
+            raise LLMAdapterConfigurationError(_INJECTION_CONFLICT_MESSAGE)
+        if llm_injection is not None and config.target_name not in LLM_RCA_BASELINES:
+            raise LLMAdapterConfigurationError(_injection_target_mismatch_message())
+
         full_fixture, full_audit = load_rca_fixture(dataset_file, split=None)
         require_train = adapter_override is None and config.target_name == "majority_service"
         train_cases, eval_cases, resolved_eval_split = validate_dataset_splits(
@@ -450,15 +830,53 @@ def run_rca_experiment(
         adapter = adapter_override or _build_rca_adapter(
             config.target_name,
             train_cases=train_truths,
+            injection=llm_injection,
         )
-        baseline_meta["model_config_snapshot"] = adapter.config_snapshot().model_dump(mode="json")
+        snapshot = adapter.config_snapshot()
+        baseline_meta["model_config_snapshot"] = snapshot.model_dump(mode="json")
+        if config.target_name in LLM_RCA_BASELINES:
+            baseline_meta.update(
+                {
+                    "requested_adapter_id": config.target_name,
+                    "actual_adapter_id": snapshot.method_name,
+                    "adapter_class": (
+                        f"{type(adapter).__module__}.{type(adapter).__qualname__}"
+                    ),
+                    "prompt_version": snapshot.prompt_version,
+                    "injection": (
+                        _safe_injection_metadata(llm_injection)
+                        if llm_injection is not None
+                        else None
+                    ),
+                }
+            )
 
         result = evaluate_fixture_with_adapter(
             eval_fixture,
             adapter,
             run_id=exp_id,
             dataset_sha256=full_audit.dataset_sha256,
+            redact_error_messages=redacts_error_text,
         )
+        if redacts_error_text:
+            result = result.model_copy(
+                update={
+                    "predictions": [
+                        (
+                            prediction.model_copy(
+                                update={
+                                    "raw_output": _scrub_provider_identifiers(
+                                        prediction.raw_output
+                                    )
+                                }
+                            )
+                            if prediction.raw_output is not None
+                            else prediction
+                        )
+                        for prediction in result.predictions
+                    ]
+                }
+            )
         eval_truths = [c.to_ground_truth() for c in eval_fixture.cases]
         rca_metrics = rca_evaluation_metrics(
             result.predictions,
@@ -506,8 +924,8 @@ def run_rca_experiment(
         )
     except Exception as exc:
         status = "failed"
-        error_info = {"type": type(exc).__name__, "message": str(exc)}
-        log_lines.append(f"ERROR: {type(exc).__name__}: {exc}")
+        error_info = _safe_run_error_info(exc, redact=redacts_error_text)
+        log_lines.append(f"ERROR: {error_info['type']}: {error_info['message']}")
         (out_dir / "summary.json").write_text(
             _canonical_json({"status": "failed", "error": error_info}),
             encoding="utf-8",
@@ -849,6 +1267,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "rca_baselines": SUPPORTED_RCA_BASELINES,
             "clustering_baselines": SUPPORTED_CLUSTERING_BASELINES,
+            "llm_baselines": {
+                k: {"description": v, "requires_dependency_injection": True}
+                for k, v in LLM_RCA_BASELINES.items()
+            },
             "blocked_llm_baselines": {k: v.required_modules for k, v in PENDING_RCA_BASELINES.items()},
         }, indent=2))
         return 0
