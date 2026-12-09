@@ -1,1 +1,2 @@
 artifacts/** -text
+/data/synthetic_llm_smoke_fixture.json text eol=lf

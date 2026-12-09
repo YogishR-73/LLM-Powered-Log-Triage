@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0.0",
+  "dataset_name": "synthetic-llm-provider-smoke-fixture",
+  "dataset_version": "1.0.0",
+  "source": "repository-local synthetic fixture for real-provider smoke testing (Task 5); derived from data/synthetic_rca_fixture.json",
+  "license": "Project-generated synthetic test data; not a real benchmark",
+  "is_synthetic": true,
+  "warning": "SYNTHETIC SMOKE DATA ONLY. It contains no customer logs. Do not report metrics from this fixture as RCA performance.",
+  "cases": [
+    {
+      "case_id": "smoke_llm_001",
+      "split": "smoke",
+      "description": "Synthetic database pool exhaustion cascading to checkout and payment timeouts.",
+      "fault_type": "pool_exhaustion",
+      "root_cause_service": "database",
+      "root_cause_event_id": null,
+      "candidate_services": ["database", "checkout", "payment", "api"],
+      "log_lines": [
+        "2026-10-11 12:00:00 [ERROR] database: Connection pool exhausted",
+        "2026-10-11 12:00:02 [ERROR] checkout: Request to database timed out",
+        "2026-10-11 12:00:03 [ERROR] payment: Payment authorization request timed out",
+        "2026-10-11 12:00:04 [WARN] api: Elevated checkout latency detected"
+      ]
+    },
+    {
+      "case_id": "smoke_llm_002",
+      "split": "smoke",
+      "description": "Synthetic auth signing-key mismatch causing gateway 401 errors.",
+      "fault_type": "auth_failure",
+      "root_cause_service": "auth",
+      "root_cause_event_id": null,
+      "candidate_services": ["auth", "gateway", "orders"],
+      "log_lines": [
+        "2026-10-11 11:00:00 [ERROR] auth: JWT signing key verification failed",
+        "2026-10-11 11:00:01 [ERROR] gateway: Upstream auth rejected bearer token (401)",
+        "2026-10-11 11:00:02 [WARN] orders: Request rejected by gateway unauthorized"
+      ]
+    }
+  ]
+}
