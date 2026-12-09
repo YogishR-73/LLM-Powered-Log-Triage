@@ -9,7 +9,7 @@ dashboard, and SHA-256 verification reuses ``verify_experiment_dir`` and
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,8 @@ from experiments.rca_experiment_runner import (
     SUPPORTED_RCA_BASELINES,
     verify_experiment_dir,
 )
-from experiments.verify_run_artifacts import verify_run_dir
+from experiments.verify_run_artifacts import _safe_artifact_path, _verify_hash_map, verify_run_dir
+from src.evaluation.prediction_artifacts import sha256_file
 
 SUPPORTED_EXPERIMENT_MANIFEST_VERSIONS = {"1.0.0"}
 
@@ -125,6 +126,20 @@ class LLMStatusInfo:
 
 
 @dataclass(frozen=True)
+class FrozenBundle:
+    """A prediction or independent score bundle and its local verification result."""
+
+    kind: str
+    artifact_dir: str
+    payload: dict[str, Any] | None = None
+    n_hashes: int = 0
+    error: str | None = None
+    source_prediction: str | None = None
+    manifest: dict[str, Any] = field(default_factory=dict)
+    manifest_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class DashboardSnapshot:
     """Complete artifact-driven state for the evaluation dashboard."""
 
@@ -138,6 +153,7 @@ class DashboardSnapshot:
     registered_ablations: dict[str, dict[str, Any]] = field(default_factory=dict)
     dataset_classification: str = "none"
     warnings: list[str] = field(default_factory=list)
+    frozen_bundles: list[FrozenBundle] = field(default_factory=list)
 
 
 def inspect_llm_availability(repo_root: str | Path) -> LLMStatusInfo:
@@ -612,6 +628,63 @@ def _parse_performance_bundle(bundle_dir: Path, root: Path) -> PerformanceBundle
     )
 
 
+def _read_frozen_bundle(manifest_path: Path, root: Path, *, kind: str) -> FrozenBundle:
+    directory = manifest_path.parent
+    bundle = FrozenBundle(kind=kind, artifact_dir=str(directory))
+    manifest, error = _read_json_safe(manifest_path, root)
+    if error or not isinstance(manifest, dict):
+        return replace(bundle, error=error or "Invalid bundle manifest")
+    try:
+        _safe_artifact_path(directory, manifest_path.name)
+        payload_name = (
+            manifest.get("prediction_file", "predictions.json")
+            if kind == "prediction" else "service_evaluation_summary.json"
+        )
+        path = _safe_artifact_path(directory, payload_name)
+        hashes = manifest.get("artifact_sha256")
+        if not isinstance(hashes, dict) or payload_name not in hashes:
+            raise ValueError("Bundle manifest does not cover its payload")
+        checks = _verify_hash_map(directory, hashes, manifest_path.name)
+        failed = [check["artifact"] for check in checks if check["status"] != "ok"]
+        if failed:
+            raise ValueError(f"Checksum verification failed for {', '.join(failed)}")
+        payload, error = _read_json_safe(path, root)
+        if error or not isinstance(payload, dict) or payload.get("schema_version") != 1:
+            raise ValueError(error or "Invalid or unsupported bundle payload")
+        if kind == "prediction" and (
+            payload.get("prediction_mode") != "ground_truth_blind" or not isinstance(payload.get("cases"), list)
+        ):
+            raise ValueError("Invalid frozen prediction bundle")
+        return replace(
+            bundle, payload=payload, n_hashes=len(checks), manifest=manifest,
+            manifest_sha256=sha256_file(manifest_path),
+        )
+    except (OSError, ValueError) as exc:
+        return replace(bundle, error=str(exc))
+
+
+def _discover_frozen_bundles(root: Path) -> list[FrozenBundle]:
+    predictions = [
+        _read_frozen_bundle(path, root, kind="prediction")
+        for path in sorted(root.rglob("prediction_manifest.json"))
+        if not (path.parent / "manifest.json").is_file()
+    ]
+    by_digest = {bundle.manifest_sha256: bundle for bundle in predictions if bundle.manifest_sha256}
+    scores = []
+    for path in sorted(root.rglob("service_evaluation_manifest.json")):
+        score = _read_frozen_bundle(path, root, kind="score")
+        source_digest = score.manifest.get("prediction_manifest_sha256")
+        prediction = by_digest.get(source_digest) if isinstance(source_digest, str) else None
+        if prediction is not None:
+            filename = prediction.manifest.get("prediction_file", "predictions.json")
+            if prediction.manifest["artifact_sha256"][filename] == score.manifest.get("prediction_file_sha256"):
+                score = replace(score, source_prediction=prediction.artifact_dir)
+            else:
+                score = replace(score, payload=None, error="Scoring manifest disagrees with the source prediction digest")
+        scores.append(score)
+    return predictions + scores
+
+
 def load_dashboard_snapshot(
     artifact_root: str | Path = Path("artifacts"),
     *,
@@ -704,8 +777,14 @@ def load_dashboard_snapshot(
             if perf is not None:
                 performance_bundles.append(perf)
 
+    frozen_bundles = _discover_frozen_bundles(root)
     types_seen = {e.dataset_type for e in experiments} - {"unknown"}
-    if not experiments and not robustness_bundles and not performance_bundles:
+    for bundle in frozen_bundles:
+        payload = bundle.payload or {}
+        dataset = payload.get("experiment") if bundle.kind == "prediction" else payload.get("dataset")
+        if isinstance(dataset, dict) and isinstance(dataset.get("is_synthetic"), bool):
+            types_seen.add(_classify_dataset_type(dataset["is_synthetic"]))
+    if not experiments and not robustness_bundles and not performance_bundles and not frozen_bundles:
         ds_class = "none"
     elif types_seen == {"synthetic"}:
         ds_class = "synthetic"
@@ -729,6 +808,7 @@ def load_dashboard_snapshot(
         registered_ablations=ablations_meta,
         dataset_classification=ds_class,
         warnings=warnings,
+        frozen_bundles=frozen_bundles,
     )
 
 

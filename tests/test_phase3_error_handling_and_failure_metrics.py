@@ -16,6 +16,7 @@ from evaluation.dataset_loader import load_rca_fixture
 from evaluation.metrics import rca_evaluation_metrics
 from evaluation.pipeline_adapter import MockTriageAdapter, evaluate_fixture_with_adapter
 from evaluation.schemas import IncidentInput, IncidentPrediction, ModelConfigSnapshot
+import experiments.rca_experiment_runner as experiment_runner
 from experiments.rca_experiment_runner import (
     ExperimentConfig,
     run_rca_experiment,
@@ -64,6 +65,86 @@ def test_single_and_multiple_case_failures_continue_and_preserve_order() -> None
     assert result.summary.prediction_success_rate == pytest.approx(0.5)
     assert result.summary.prediction_failure_rate == pytest.approx(0.5)
     assert result.summary.top_1_accuracy == pytest.approx(0.5)
+
+
+def test_evaluation_json_excludes_timeout_from_structured_output_failures(tmp_path: Path) -> None:
+    class OneTimeoutAdapter(MockTriageAdapter):
+        def run_case(self, case: IncidentInput) -> IncidentPrediction:
+            if case.case_id == "syn_inc_001":
+                raise TimeoutError("offline timeout")
+            return super().run_case(case)
+
+    config = ExperimentConfig(
+        experiment_name="one_timeout",
+        run_kind="baseline",
+        target_name="keyword_severity",
+        dataset_path=str(SYNTHETIC_RCA_FIXTURE),
+    )
+    directory, manifest = run_rca_experiment(config, out_root=tmp_path, adapter_override=OneTimeoutAdapter())
+    metrics = manifest["evaluation_summary"]["rca_metrics"]
+    assert metrics["n_timeout"] == 1
+    assert metrics["n_invalid_output"] == 0
+    summary = json.loads((directory / "evaluation.json").read_bytes())["summary"]
+    assert summary["prediction_failure_rate"] == pytest.approx(0.25)
+    assert summary["structured_output_failure_rate"] == 0.0
+
+
+@pytest.mark.parametrize("tamper", [False, True], ids=["verified", "tampered"])
+def test_runner_opens_separate_labels_only_after_verifying_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: bool
+) -> None:
+    raw = json.loads(SYNTHETIC_RCA_FIXTURE.read_bytes())
+    labels = []
+    for case in raw["cases"]:
+        label = {"case_id": case["case_id"], "split": case["split"]}
+        for name in ("root_cause_service", "root_cause_event_id", "fault_type"):
+            label[name] = case.pop(name)
+        labels.append(label)
+    input_path = tmp_path / "inputs.json"
+    input_path.write_text(json.dumps(raw), encoding="utf-8")
+    labels_path = tmp_path / "held-out-labels.json"
+    verify = experiment_runner.verify_prediction_bundle
+    load_truths = experiment_runner.load_comparison_truths
+    stages = []
+
+    def verify_predictions(path: Path):
+        assert not labels_path.exists()
+        stages.append("verify")
+        if tamper:
+            path.write_text('{"prediction_mode": "ground_truth_blind"}', encoding="utf-8")
+        bundle = verify(path)
+        assert all(not {"root_cause_service", "fault_type"} & row.keys() for row in bundle[0]["cases"])
+        labels_path.write_text(json.dumps(labels), encoding="utf-8")
+        return bundle
+
+    def read_labels(*args, **kwargs):
+        stages.append("score")
+        assert labels_path.is_file()
+        return load_truths(*args, **kwargs)
+
+    monkeypatch.setattr(experiment_runner, "verify_prediction_bundle", verify_predictions)
+    monkeypatch.setattr(experiment_runner, "load_comparison_truths", read_labels)
+    config = ExperimentConfig(
+        experiment_name="frozen_comparison",
+        run_kind="baseline",
+        target_name="first_error_timestamp",
+        dataset_path=str(input_path),
+        held_out_labels_path=str(labels_path),
+    )
+    directory, manifest = run_rca_experiment(config, out_root=tmp_path / "runs")
+    monkeypatch.setattr(experiment_runner, "verify_prediction_bundle", verify)
+    if tamper:
+        assert stages == ["verify"]
+        assert manifest["status"] == "failed"
+        assert "artifact hash mismatch" in manifest["error"]["message"]
+        assert not (directory / "evaluation.json").exists()
+        assert verify_experiment_dir(directory)["ok"] is False
+    else:
+        assert stages == ["verify", "score"]
+        assert manifest["status"] == "completed"
+        assert manifest["prediction_manifest_sha256"]
+        assert manifest["evaluation_summary"]["rca_metrics"]["top_1_accuracy"] == 1.0
+        assert verify_experiment_dir(directory)["ok"]
 
 
 def test_all_cases_fail_and_no_cases_fail_boundaries(tmp_path: Path) -> None:

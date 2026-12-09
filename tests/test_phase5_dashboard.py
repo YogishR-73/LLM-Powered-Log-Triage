@@ -16,9 +16,67 @@ from evaluation.dashboard_data import (
 from evaluation.pipeline_adapter import MockTriageAdapter
 from evaluation.schemas import IncidentInput, IncidentPrediction, ModelConfigSnapshot
 from experiments.rca_experiment_runner import ExperimentConfig, run_rca_experiment
+from src.evaluation.prediction_artifacts import sha256_file, write_json
+from src.evaluation.service_scoring import score_frozen_predictions
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_RCA_FIXTURE = REPO_ROOT / "data" / "synthetic_rca_fixture.json"
+
+
+def test_dashboard_discovers_verifies_and_displays_member3_frozen_bundles(tmp_path: Path, monkeypatch) -> None:
+    prediction_path = tmp_path / "pilot" / "predictions" / "predictions.json"
+    score_dir = tmp_path / "pilot" / "independent_scores"
+    labels_path = tmp_path / "labels.json"
+    write_json(prediction_path, {
+        "schema_version": 1,
+        "prediction_mode": "ground_truth_blind",
+        "experiment": {
+            "experiment_id": "offline_pilot", "dataset_name": "synthetic fixture",
+            "dataset_version": "fixture-1", "dataset_split": "test", "is_synthetic": True,
+        },
+        "n_cases_total": 2,
+        "n_cases_successful": 2,
+        "n_cases_failed": 0,
+        "n_cases_abstained": 1,
+        "cases": [
+            {"case_id": "case-1", "status": "completed",
+             "ranked_service_names": ["db"], "candidate_service_names": ["db"]},
+            {"case_id": "case-2", "status": "completed",
+             "prediction_outcome": "abstained_insufficient_evidence",
+             "ranked_service_names": [], "candidate_service_names": []},
+        ],
+    })
+    write_json(prediction_path.parent / "prediction_manifest.json", {
+        "schema_version": 1,
+        "prediction_file": prediction_path.name,
+        "artifact_sha256": {prediction_path.name: sha256_file(prediction_path)},
+    })
+    write_json(labels_path, {
+        "benchmark_name": "synthetic fixture", "benchmark_version": "fixture-1", "benchmark_split": "test",
+        "cases": [
+            {"case_id": case_id, "faulty_services": ["db"], "ground_truth_source": "synthetic test"}
+            for case_id in ("case-1", "case-2")
+        ],
+    })
+    score_frozen_predictions(prediction_path, labels_path, score_dir)
+    snapshot = load_dashboard_snapshot(tmp_path)
+    prediction, score = snapshot.frozen_bundles
+    assert snapshot.dataset_classification == "synthetic"
+    assert prediction.error is None and prediction.n_hashes == 1
+    assert prediction.payload["n_cases_abstained"] == 1
+    assert score.source_prediction == str(prediction_path.parent)
+    assert score.payload["faulty_service_candidate_coverage"]["rate"] == 0.5
+    assert score.payload["service_ranking_metrics"]["top_1_accuracy"] == 0.5
+
+    monkeypatch.setenv("TRIAGE_ARTIFACT_ROOT", str(tmp_path))
+    app = AppTest.from_file(str(REPO_ROOT / "app/dashboard.py"), default_timeout=20).run()
+    assert not app.exception
+    assert {tab.label for tab in app.tabs} >= {"Frozen predictions", "Independent scores"}
+
+    (score_dir / "service_evaluation_summary.json").write_text("{}", encoding="utf-8")
+    _, invalid_score = load_dashboard_snapshot(tmp_path).frozen_bundles
+    assert invalid_score.payload is None
+    assert "Checksum verification failed" in invalid_score.error
 
 
 def test_missing_and_empty_artifact_roots_do_not_crash(tmp_path: Path) -> None:

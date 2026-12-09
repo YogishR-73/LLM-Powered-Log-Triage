@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Iterable, Protocol
 
 from pydantic import ValidationError
 
@@ -22,7 +22,6 @@ from evaluation.schemas import (
     DatasetMetadata,
     EvaluationResult,
     EvaluationSummary,
-    GroundTruth,
     IncidentInput,
     IncidentPrediction,
     ModelConfigSnapshot,
@@ -143,15 +142,13 @@ def _safe_llm_error_message(status: str | None) -> str:
     return _LLM_ERROR_MESSAGES.get(status or "", _DEFAULT_LLM_ERROR_MESSAGE)
 
 
-def evaluate_fixture_with_adapter(
-    fixture: RCADatasetFixture,
+def predict_cases(
+    cases: Iterable[IncidentInput],
     adapter: TriageAdapter,
     *,
-    run_id: str,
-    dataset_sha256: str | None = None,
     redact_error_messages: bool = False,
-) -> EvaluationResult:
-    """Run an adapter over all cases in a validated fixture with per-case isolation.
+) -> list[IncidentPrediction]:
+    """Run label-free prediction with per-case isolation.
 
     ``redact_error_messages=True`` is used for LLM adapter runs. Only the status and
     the exception class name are kept; exception text is replaced with a fixed
@@ -159,17 +156,11 @@ def evaluate_fixture_with_adapter(
     runs keep the sanitized message for debugging, exactly as before.
     """
     predictions: list[IncidentPrediction] = []
-    ground_truths: list[GroundTruth] = []
-    latencies: list[float] = []
-
-    for case in fixture.cases:
-        case_input = case.to_input()
-        truth = case.to_ground_truth()
-        ground_truths.append(truth)
-
+    for case in cases:
+        case = ensure_incident_input(case)
         t0 = time.perf_counter()
         try:
-            pred = adapter.run_case(case_input)
+            pred = adapter.run_case(case)
         except (NotImplementedError, MemoryError):
             raise
         except Exception as exc:
@@ -223,9 +214,18 @@ def evaluate_fixture_with_adapter(
                 )
 
         predictions.append(pred)
-        latencies.append(pred.latency_ms)
+    return predictions
 
-    rca_metrics = rca_evaluation_metrics(predictions, ground_truths, ks=(1, 3))
+
+def build_evaluation_result(
+    predictions: list[IncidentPrediction],
+    dataset: DatasetMetadata,
+    model_config: ModelConfigSnapshot,
+    rca_metrics: dict[str, Any],
+    *,
+    run_id: str,
+) -> EvaluationResult:
+    """Serialize the scores computed by the evaluator, shared by both entry points."""
     summary = EvaluationSummary(
         n_incidents=rca_metrics["n_incidents"],
         n_succeeded=rca_metrics["n_succeeded"],
@@ -234,33 +234,56 @@ def evaluate_fixture_with_adapter(
         n_scoring_failed=rca_metrics["n_scoring_failed"],
         prediction_success_rate=rca_metrics["prediction_success_rate"],
         prediction_failure_rate=rca_metrics["prediction_failure_rate"],
-        structured_output_failure_rate=rca_metrics["failed_prediction_rate"],
+        structured_output_failure_rate=rca_metrics["invalid_prediction_rate"],
         top_1_accuracy=rca_metrics["top_1_accuracy"],
         top_3_accuracy=rca_metrics["top_k_accuracy"]["3"],
         mean_reciprocal_rank=rca_metrics["mean_reciprocal_rank"],
-        latency_ms=latency_summary_ms(latencies),
+        latency_ms=latency_summary_ms([prediction.latency_ms for prediction in predictions]),
     )
 
     notes = []
-    if fixture.is_synthetic:
+    if dataset.is_synthetic:
         notes.append("SYNTHETIC FIXTURE ONLY: Do not report these metrics as real-world RCA evidence.")
 
-    split = fixture.cases[0].split if len({c.split for c in fixture.cases}) == 1 else "smoke"
     return EvaluationResult(
         run_id=run_id,
         created_at_utc=datetime.now(timezone.utc).isoformat(),
         n_repeats=1,
-        dataset=DatasetMetadata(
+        dataset=dataset,
+        model_config_snapshot=model_config,
+        summary=summary,
+        predictions=predictions,
+        notes=notes,
+    )
+
+
+def evaluate_fixture_with_adapter(
+    fixture: RCADatasetFixture,
+    adapter: TriageAdapter,
+    *,
+    run_id: str,
+    dataset_sha256: str | None = None,
+    redact_error_messages: bool = False,
+) -> EvaluationResult:
+    """Evaluate an already-loaded fixture in memory for tests and local callers."""
+    predictions = predict_cases(
+        (case.to_input() for case in fixture.cases), adapter,
+        redact_error_messages=redact_error_messages,
+    )
+    metrics = rca_evaluation_metrics(predictions, [case.to_ground_truth() for case in fixture.cases])
+    split = fixture.cases[0].split if len({case.split for case in fixture.cases}) == 1 else "smoke"
+    return build_evaluation_result(
+        predictions,
+        DatasetMetadata(
             dataset_name=fixture.dataset_name,
             dataset_version=fixture.dataset_version,
             source=fixture.source,
             split=split,
             is_synthetic=fixture.is_synthetic,
-            n_cases=rca_metrics["n_incidents"],
+            n_cases=metrics["n_incidents"],
             dataset_sha256=dataset_sha256,
         ),
-        model_config_snapshot=adapter.config_snapshot(),
-        summary=summary,
-        predictions=predictions,
-        notes=notes,
+        adapter.config_snapshot(),
+        metrics,
+        run_id=run_id,
     )

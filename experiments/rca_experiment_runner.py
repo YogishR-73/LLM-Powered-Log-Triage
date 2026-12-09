@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
@@ -49,12 +50,11 @@ from evaluation.baselines import (
 )
 from evaluation.dataset_loader import (
     LabelAuditReport,
-    audit_rca_labels,
-    load_rca_fixture,
-    validate_dataset_splits,
+    load_comparison_inputs,
+    load_comparison_truths,
 )
 from evaluation.metrics import efficiency_summary, rca_evaluation_metrics
-from evaluation.pipeline_adapter import TriageAdapter, evaluate_fixture_with_adapter
+from evaluation.pipeline_adapter import TriageAdapter, build_evaluation_result, predict_cases
 from evaluation.rcaeval_loader import (
     SplitValidationResult,
     build_rcaeval_experiment_extra_params,
@@ -68,6 +68,7 @@ from evaluation.schemas import (
     save_evaluation_result,
 )
 from experiments.verify_run_artifacts import _read_manifest, _safe_artifact_path, _verify_hash_map
+from src.evaluation.prediction_artifacts import verify_prediction_bundle, write_json
 from src.log_intelligence import (
     ClusteringConfig,
     EmbeddingConfig,
@@ -369,6 +370,7 @@ class ExperimentConfig(BaseModel):
     seed: int = 0
     ks: list[int] = Field(default_factory=lambda: [1, 3])
     labels_path: str | None = None
+    held_out_labels_path: str | None = None
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -774,6 +776,7 @@ def run_rca_experiment(
         "dataset_path": str(config.dataset_path),
         "dataset_sha256": _sha256_file(dataset_file) if dataset_file.is_file() else None,
     }
+    prediction_manifest_sha256: str | None = None
     baseline_meta: dict[str, Any] = {"name": config.target_name, "run_kind": config.run_kind}
     if config.target_name in SUPPORTED_ABLATIONS:
         spec = SUPPORTED_ABLATIONS[config.target_name]
@@ -790,47 +793,47 @@ def run_rca_experiment(
         if llm_injection is not None and config.target_name not in LLM_RCA_BASELINES:
             raise LLMAdapterConfigurationError(_injection_target_mismatch_message())
 
-        full_fixture, full_audit = load_rca_fixture(dataset_file, split=None)
+        held_out_path = Path(config.held_out_labels_path) if config.held_out_labels_path is not None else None
+        if held_out_path is not None and held_out_path.resolve() == dataset_file:
+            raise ValueError("held-out labels must be stored separately from comparison inputs")
         require_train = adapter_override is None and config.target_name == "majority_service"
-        train_cases, eval_cases, resolved_eval_split = validate_dataset_splits(
-            full_fixture,
+        inputs = load_comparison_inputs(
+            dataset_file,
             require_train=require_train,
             eval_split=config.split,
+            separate_labels=held_out_path is not None,
         )
-        eval_fixture = full_fixture.model_copy(update={"cases": eval_cases})
-        eval_audit = audit_rca_labels(eval_fixture, dataset_sha256=full_audit.dataset_sha256)
-        train_case_ids = [c.case_id for c in train_cases]
-        eval_case_ids = [c.case_id for c in eval_cases]
+        dataset = inputs.dataset
+        train_case_ids = [c.case_id for c in inputs.train_truths]
+        eval_case_ids = [c.case_id for c in inputs.eval_cases]
 
         dataset_meta.update(
             {
-                "dataset_name": full_fixture.dataset_name,
-                "dataset_version": full_fixture.dataset_version,
-                "is_synthetic": full_fixture.is_synthetic,
-                "n_cases": eval_audit.n_cases,
-                "n_total_dataset_cases": full_audit.n_cases,
-                "split_counts": full_audit.split_counts,
-                "eval_split_counts": eval_audit.split_counts,
-                "train_split": "train" if train_cases else None,
-                "eval_split": resolved_eval_split,
+                "dataset_name": dataset.dataset_name,
+                "dataset_version": dataset.dataset_version,
+                "is_synthetic": dataset.is_synthetic,
+                "n_cases": dataset.n_cases,
+                "n_total_dataset_cases": sum(inputs.split_counts.values()),
+                "split_counts": inputs.split_counts,
+                "eval_split_counts": dict(sorted(Counter(c.split for c in inputs.eval_cases).items())),
+                "train_split": "train" if inputs.train_truths else None,
+                "eval_split": inputs.eval_split,
                 "train_case_ids": train_case_ids,
                 "eval_case_ids": eval_case_ids,
                 "split_methodology": config.extra_params.get("split_methodology"),
-                "root_cause_service_counts": eval_audit.root_cause_service_counts,
-                "dataset_sha256": full_audit.dataset_sha256,
+                "dataset_sha256": dataset.dataset_sha256,
                 "dataset_bundle_sha256": config.extra_params.get("dataset_bundle_sha256"),
             }
         )
         log_lines.append(
-            f"Loaded dataset={full_fixture.dataset_name} v={full_fixture.dataset_version} "
-            f"is_synthetic={full_fixture.is_synthetic} train_cases={len(train_case_ids)} "
-            f"eval_cases={len(eval_case_ids)} eval_split={resolved_eval_split}"
+            f"Loaded dataset={dataset.dataset_name} v={dataset.dataset_version} "
+            f"is_synthetic={dataset.is_synthetic} train_cases={len(train_case_ids)} "
+            f"eval_cases={len(eval_case_ids)} eval_split={inputs.eval_split}"
         )
 
-        train_truths: list[GroundTruth | IncidentCase] = [c.to_ground_truth() for c in train_cases]
         adapter = adapter_override or _build_rca_adapter(
             config.target_name,
-            train_cases=train_truths,
+            train_cases=inputs.train_truths,
             injection=llm_injection,
         )
         snapshot = adapter.config_snapshot()
@@ -852,53 +855,66 @@ def run_rca_experiment(
                 }
             )
 
-        result = evaluate_fixture_with_adapter(
-            eval_fixture,
+        predictions = predict_cases(
+            (case.to_input() for case in inputs.eval_cases),
             adapter,
-            run_id=exp_id,
-            dataset_sha256=full_audit.dataset_sha256,
             redact_error_messages=redacts_error_text,
         )
         if redacts_error_text:
-            result = result.model_copy(
-                update={
-                    "predictions": [
-                        (
-                            prediction.model_copy(
-                                update={
-                                    "raw_output": _scrub_provider_identifiers(
-                                        prediction.raw_output
-                                    )
-                                }
-                            )
-                            if prediction.raw_output is not None
-                            else prediction
-                        )
-                        for prediction in result.predictions
-                    ]
-                }
-            )
-        eval_truths = [c.to_ground_truth() for c in eval_fixture.cases]
+            predictions = [
+                prediction.model_copy(
+                    update={"raw_output": _scrub_provider_identifiers(prediction.raw_output)}
+                ) if prediction.raw_output is not None else prediction
+                for prediction in predictions
+            ]
+        frozen_path = out_dir / "predictions.json"
+        records = [prediction.model_dump(mode="json") for prediction in predictions]
+        write_json(frozen_path, {
+            "schema_version": 1,
+            "prediction_mode": "ground_truth_blind",
+            "experiment": {"experiment_id": exp_id, **dataset.model_dump(mode="json")},
+            "cases": records,
+        })
+        jsonl_path = out_dir / "predictions.jsonl"
+        jsonl_path.write_text(
+            "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in records),
+            encoding="utf-8",
+        )
+        write_json(out_dir / "prediction_manifest.json", {
+            "schema_version": 1,
+            "experiment_id": exp_id,
+            "prediction_file": frozen_path.name,
+            "artifact_sha256": {path.name: _sha256_file(path) for path in (frozen_path, jsonl_path)},
+        })
+        verified, _, prediction_manifest_sha256 = verify_prediction_bundle(frozen_path)
+        predictions = [IncidentPrediction.model_validate(record) for record in verified["cases"]]
+        if [prediction.case_id for prediction in predictions] != eval_case_ids:
+            raise ValueError("frozen predictions do not match the evaluation case IDs in order")
+
+        eval_truths, labels_sha256 = load_comparison_truths(
+            dataset_file, inputs, held_out_labels_path=held_out_path
+        )
+        dataset_meta["held_out_labels_sha256"] = labels_sha256
+        dataset_meta["root_cause_service_counts"] = dict(
+            sorted(Counter(truth.root_cause_service for truth in eval_truths).items())
+        )
         rca_metrics = rca_evaluation_metrics(
-            result.predictions,
+            predictions,
             eval_truths,
             ks=tuple(config.ks),
         )
-        eff_metrics = efficiency_summary(result.predictions)
+        eff_metrics = efficiency_summary(predictions)
 
         if rca_metrics["n_failed"] == rca_metrics["n_incidents"] and rca_metrics["n_incidents"] > 0:
             status = "failed"
         elif rca_metrics["n_failed"] > 0 or rca_metrics.get("n_scoring_failed", 0) > 0:
             status = "partial_failure"
 
-        # Save raw predictions separately as JSONL
-        pred_lines = [
-            json.dumps(p.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
-            for p in result.predictions
-        ]
-        (out_dir / "predictions.jsonl").write_text(
-            ("\n".join(pred_lines) + "\n") if pred_lines else "",
-            encoding="utf-8",
+        evaluation_metrics = rca_metrics
+        if "3" not in rca_metrics["top_k_accuracy"]:
+            evaluation_metrics = rca_evaluation_metrics(predictions, eval_truths)
+        result = build_evaluation_result(
+            predictions, dataset, snapshot, evaluation_metrics, run_id=exp_id
         )
         save_evaluation_result(result, out_dir / "evaluation.json")
 
@@ -908,11 +924,11 @@ def run_rca_experiment(
                 "status": p.status,
                 "error_type": p.error_type,
             }
-            for p in result.predictions
+            for p in predictions
         ]
         eval_summary = {
             "status": status,
-            "is_synthetic": full_fixture.is_synthetic,
+            "is_synthetic": dataset.is_synthetic,
             "rca_metrics": rca_metrics,
             "efficiency_metrics": eff_metrics,
             "case_statuses": case_statuses,
@@ -952,6 +968,7 @@ def run_rca_experiment(
             "dataset_sha256": dataset_meta.get("dataset_sha256"),
         },
         "evaluation_summary": eval_summary,
+        "prediction_manifest_sha256": prediction_manifest_sha256,
         "error": error_info,
     }
     manifest = _finalize_artifacts(out_dir, manifest_payload, log_lines)
@@ -1241,6 +1258,9 @@ def verify_experiment_dir(experiment_dir: str | Path) -> dict[str, Any]:
     run_kind = manifest.get("run_kind")
     status = manifest.get("status")
     required = {"checksums.json", "environment.json", "summary.json", "run.log"}
+    frozen_digest = manifest.get("prediction_manifest_sha256")
+    if frozen_digest is not None:
+        required.update({"prediction_manifest.json", "predictions.json", "predictions.jsonl"})
     if run_kind == "robustness_and_performance":
         required.update({"robustness_results.json", "performance_results.json", "scenario_manifest.json"})
     elif run_kind in ("baseline", "ablation"):
@@ -1274,6 +1294,19 @@ def verify_experiment_dir(experiment_dir: str | Path) -> dict[str, Any]:
     failures = [c for c in checks if c["status"] != "ok"]
     if any(c["artifact"] == "pipeline_outputs/run_manifest.json" and c["status"] == "ok" for c in checks):
         errors.extend(_pipeline_inventory_errors(root, manifest_checksums))
+    if any(c["artifact"] == "prediction_manifest.json" and c["status"] == "ok" for c in checks):
+        try:
+            prediction_path = _safe_artifact_path(root, "predictions.json")
+            if prediction_path.parent != root:
+                raise ValueError("frozen predictions must be beside their manifest")
+            _, prediction_manifest, digest = verify_prediction_bundle(prediction_path)
+            if frozen_digest is not None and digest != frozen_digest:
+                errors.append("frozen prediction manifest digest differs from experiment provenance")
+            if any(manifest_checksums.get(name) != expected
+                   for name, expected in prediction_manifest["artifact_sha256"].items()):
+                errors.append("frozen prediction checksum map differs from the experiment")
+        except (OSError, ValueError) as exc:
+            errors.append(f"cannot verify frozen prediction bundle: {exc}")
     if any(c["artifact"] == "summary.json" and c["status"] == "ok" for c in checks):
         try:
             summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
@@ -1321,6 +1354,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ablation", help="Run a single controlled ablation.")
     parser.add_argument("--ablation-suite", choices=["rca", "pipeline"], help="Run all ablations in a family.")
     parser.add_argument("--dataset", type=Path, help="Path to RCA fixture JSON or raw log file.")
+    parser.add_argument("--held-out-labels", help="Separate JSON array of RCA held-out labels.")
     parser.add_argument("--split", choices=["train", "dev", "test", "smoke"], default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-root", type=Path, default=Path("artifacts") / "experiments")
@@ -1393,6 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_kind="baseline",
                 target_name=args.baseline,
                 dataset_path=str(args.dataset),
+                held_out_labels_path=args.held_out_labels,
                 split=args.split,
                 seed=args.seed,
             )
@@ -1404,6 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
                     run_kind="baseline",
                     target_name=name,
                     dataset_path=str(args.dataset),
+                    held_out_labels_path=args.held_out_labels,
                     split=args.split,
                     seed=args.seed,
                 )
@@ -1419,6 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_kind="ablation",
                 target_name=args.ablation,
                 dataset_path=str(args.dataset),
+                held_out_labels_path=args.held_out_labels,
                 split=args.split,
                 seed=args.seed,
             )
@@ -1436,6 +1473,7 @@ def main(argv: list[str] | None = None) -> int:
                     run_kind="ablation",
                     target_name=name,
                     dataset_path=str(args.dataset),
+                    held_out_labels_path=args.held_out_labels,
                     split=args.split,
                     seed=args.seed,
                 )

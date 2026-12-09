@@ -32,6 +32,66 @@ def _fmt_metric(value: Any, decimals: int = 4) -> str:
     return str(value)
 
 
+def _render_frozen_bundles(snapshot: DashboardSnapshot) -> None:
+    if not snapshot.frozen_bundles:
+        return
+    st.header("9. Frozen Predictions and Independent Scores")
+    predict_tab, score_tab = st.tabs(["Frozen predictions", "Independent scores"])
+    for kind, tab in (("prediction", predict_tab), ("score", score_tab)):
+        with tab:
+            bundles = [bundle for bundle in snapshot.frozen_bundles if bundle.kind == kind]
+            if not bundles:
+                st.info("No bundles found for this stage.")
+            for bundle in bundles:
+                with st.expander(bundle.artifact_dir, expanded=len(bundles) == 1):
+                    if bundle.payload is None:
+                        st.error(bundle.error or "Bundle verification failed")
+                        continue
+                    st.caption(f"SHA-256 verified for {bundle.n_hashes} artifacts.")
+                    payload = bundle.payload
+                    dataset_key = "experiment" if kind == "prediction" else "dataset"
+                    dataset = payload.get(dataset_key)
+                    if isinstance(dataset, dict):
+                        st.write({
+                            "Dataset": dataset.get("dataset_name"),
+                            "Version": dataset.get("dataset_version"),
+                            "Split": dataset.get("dataset_split") or dataset.get("split"),
+                            "Synthetic": dataset.get("is_synthetic", "Unavailable"),
+                            "Source": dataset.get("dataset_source") or dataset.get("source"),
+                        })
+                    if kind == "prediction":
+                        st.write({
+                            "Cases": payload.get("n_cases_total"),
+                            "Completed": payload.get("n_cases_successful"),
+                            "Failed": payload.get("n_cases_failed"),
+                            "Abstained": payload.get("n_cases_abstained"),
+                        })
+                        st.dataframe(pd.DataFrame([
+                            {
+                                "Case ID": case.get("case_id"),
+                                "Status": case.get("status"),
+                                "Outcome": case.get("prediction_outcome"),
+                                "Ranked services": case.get("ranked_service_names"),
+                                "Candidate services": case.get("candidate_service_names"),
+                            }
+                            for case in payload["cases"] if isinstance(case, dict)
+                        ]))
+                    else:
+                        if bundle.source_prediction:
+                            st.caption(f"Source prediction checksums match {bundle.source_prediction}.")
+                        else:
+                            st.caption("Source predictions are unavailable for cross-checking in this artifact root.")
+                        st.write({
+                            "Benchmark": payload.get("benchmark"),
+                            "Cases": payload.get("n_cases"),
+                            "Prediction failures": payload.get("n_prediction_cases_failed"),
+                            "Prediction abstentions": payload.get("n_prediction_cases_abstained"),
+                            "Candidate-pool coverage": payload.get("faulty_service_candidate_coverage"),
+                            "Service ranking metrics": payload.get("service_ranking_metrics"),
+                            "Event ranking metrics": payload.get("event_ranking_metrics"),
+                        })
+
+
 def render_dashboard(artifact_root: str | Path | None = None) -> None:
     st.set_page_config(
         page_title="LLM Log Triage — Evaluation Dashboard",
@@ -442,6 +502,8 @@ def render_dashboard(artifact_root: str | Path | None = None) -> None:
             )
         capability_rows = snapshot.llm_status.capabilities or snapshot.llm_status.blocked_baselines
         st.dataframe(pd.DataFrame(capability_rows), use_container_width=True)
+
+    _render_frozen_bundles(snapshot)
 
 
 if __name__ == "__main__":
